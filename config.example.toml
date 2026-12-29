@@ -1,0 +1,49 @@
+# 复制为 config.toml 后，Python 的 probe、check、daemon 会读取这些参数。
+# Swift 菜单栏服务使用内置探测策略。通过 auto 命令单独控制自动恢复。
+[probe]
+targets = [
+  "https://www.google.com/generate_204",
+  "https://cp.cloudflare.com/generate_204",
+]
+trace_url = "https://www.cloudflare.com/cdn-cgi/trace"
+watched_site_url = ""
+watched_site_alias = "business-site"
+timeout_sec = 4.0
+connect_timeout_sec = 3.0
+interval_sec = 20.0
+recheck_interval_sec = 2.0
+round_budget_sec = 8.0
+slow_threshold_ms = 1500.0
+local_control_enabled = true
+direct_check_url = "http://captive.apple.com/hotspot-detect.html"
+direct_check_expected_contains = "<TITLE>Success</TITLE>"
+direct_check_timeout_sec = 3.0
+
+[failover]
+dry_run = true
+consecutive_failures_to_switch = 3
+min_switch_cooldown_sec = 300.0
+quarantine_steps_sec = [900.0, 1800.0, 3600.0]
+post_switch_wait_sec = 2.0
+post_switch_verify_timeout_sec = 12.0
+max_switch_attempts_per_incident = 3
+recovery_budget_sec = 60.0
+recovery_sample_retention_sec = 604800.0
+
+[scoring]
+ewma_alpha = 0.35
+
+[astrill]
+app_path = "/Applications/Astrill.app"
+ax_helper_path = "bin/press-favorite"
+menu_helper_path = "bin/astrill-menu"
+service_app_path = "dist/AutoAstrill.app"
+
+# 默认从收藏菜单读取。若需要限制独立 Python 引擎的候选，请填写完整收藏名。
+# [[nodes.candidates]]
+# name = "Example Favorite"
+# region = "Example"
+
+[storage]
+# 默认目录为 ~/Library/Application Support/auto-astrill，可用 AUTO_ASTRILL_HOME 覆盖。
+runtime_dir = ""

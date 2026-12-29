@@ -1,0 +1,52 @@
+# Local settings and credentials
+config.toml
+config.*.toml
+!config.example.toml
+.env
+.env.*
+*.local
+*.pem
+*.p12
+*.key
+*.mobileprovision
+*.ini
+
+# Runtime state, reports and captures
+data/
+private/
+*.sock
+service.lock
+*state.json*
+*.log
+*.jsonl
+*.trace
+*.har
+*.pcap*
+*.crash
+*.ips
+
+# Generated applications, tools and packages
+/bin/
+/dist/
+/build/
+/.build/
+*.app/
+*.dSYM/
+*.zip
+*.tar.gz
+*.egg-info/
+*.whl
+
+# Python, IDE and macOS caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.DS_Store
+._*
+.vscode/
+.idea/
+xcuserdata/

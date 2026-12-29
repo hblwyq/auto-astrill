@@ -1,0 +1,26 @@
+name: macOS checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run offline checks
+        run: |
+          python3 -B -m unittest discover -s tests -v
+          ./scripts/test-native.sh
+      - name: Build app and optional tools
+        run: |
+          ./scripts/build-app.sh
+          ./scripts/build-tools.sh
+          ./bin/auto-astrill --version
+          ./bin/auto-astrill simulate
+          codesign --verify --strict dist/AutoAstrill.app

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-astrill"
+version = "0.2.0"
+readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+description = "Automated health probing, scoring, circuit breaking, and failover switching for Astrill VPN on macOS"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+auto-astrill = "auto_astrill.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["auto_astrill*"]
