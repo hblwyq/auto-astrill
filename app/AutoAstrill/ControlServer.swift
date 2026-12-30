@@ -167,11 +167,13 @@ final class ControlServer {
             IPCResponse(ok: false, data: nil, error: "参数无效", message: "参数无效，未执行操作")
         }
         let allowed: [String: Set<String>] = [
-            "switch": ["target", "dry_run"], "recover": ["max_attempts", "budget_sec", "dry_run"],
+            "switch": ["target", "dry_run"], "recover": ["max_attempts", "budget_sec", "dry_run", "force"],
             "scan": ["limit", "return_to"], "auto": ["minutes", "subcommand"], "history": ["limit"]
         ]
         guard Set(params.keys).isSubset(of: allowed[req.action] ?? []) else { return invalid() }
-        if let value = params["dry_run"], value.boolValue == nil { return invalid() }
+        for key in ["dry_run", "force"] {
+            if let value = params[key], value.boolValue == nil { return invalid() }
+        }
         for key in ["limit", "max_attempts"] {
             if let value = params[key], !(1...1000).contains(value.intValue ?? 0) { return invalid() }
         }
@@ -210,10 +212,11 @@ final class ControlServer {
             return IPCResponse(ok: res.ok, data: .fromEncodable(res), error: res.ok ? nil : res.message, message: res.message)
 
         case "recover":
-            let maxAttempts = params["max_attempts"]?.intValue ?? 5
-            let budget = params["budget_sec"]?.doubleValue ?? 60.0
+            let maxAttempts = params["max_attempts"]?.intValue ?? 12
+            let budget = params["budget_sec"]?.doubleValue ?? 90.0
             let dryRun = params["dry_run"]?.boolValue ?? false
-            let res = engine.recoverNow(maxAttempts: maxAttempts, budgetSec: budget, dryRun: dryRun)
+            let force = params["force"]?.boolValue ?? false
+            let res = engine.recoverNow(maxAttempts: maxAttempts, budgetSec: budget, dryRun: dryRun, force: force)
             return IPCResponse(ok: res.ok, data: .fromEncodable(res), error: res.ok ? nil : res.message, message: res.message)
 
         case "scan":
@@ -223,7 +226,7 @@ final class ControlServer {
                 default: return invalid()
                 }
             }
-            let limit = params["limit"]?.intValue ?? 8
+            let limit = params["limit"]?.intValue ?? 10
             let returnTo = params["return_to"]?.stringValue
             let res = engine.scanFavorites(limit: limit, returnTo: returnTo)
             return IPCResponse(ok: res.ok, data: .fromEncodable(res), error: res.message, message: res.message)

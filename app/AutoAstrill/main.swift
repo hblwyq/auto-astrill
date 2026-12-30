@@ -43,8 +43,8 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
     private func updateTitleAndMenu() {
         guard !headless, let btn = statusItem.button else { return }
         let snap = engine.statusSnapshot()
-        if snap.busy_task != nil {
-            btn.title = "🔄 恢复中"
+        if let task = snap.busy_task {
+            btn.title = "🔄 \(task.prefix(14))"
         } else if snap.mode != "openweb" {
             btn.title = snap.mode == "disconnected" ? "⚪ 未连接" : "⚪ 离线"
         } else if snap.paused_remaining_sec > 0 {
@@ -53,7 +53,7 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
             let ms = Int(r.primaryRttMs ?? 0)
             btn.title = snap.auto_enabled ? "🟢 \(ms)ms · 自动" : "🟢 \(ms)ms"
         } else if snap.consecutive_round_failures > 0 {
-            btn.title = "🔴 \(snap.consecutive_round_failures)/3"
+            btn.title = "🔴 \(snap.consecutive_round_failures)/2"
         } else {
             btn.title = "🟡 检测中"
         }
@@ -114,7 +114,7 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             for row in rows {
                 let qTag = row.quarantined_remaining_sec > 0 ? " [隔离 \(Int(row.quarantined_remaining_sec / 60))m]" : ""
-                let rateStr = row.recovery_attempts > 0 ? " · 切入\(row.recovery_successes)/\(row.recovery_attempts)" : " · 未测"
+                let rateStr = row.recovery_attempts > 0 ? " · 切入\(row.recovery_successes)/\(row.recovery_attempts)" : " · 未测速"
                 let medStr = row.median_recovery_ms.map { " · \(String(format: "%.1f", $0 / 1000.0))s" } ?? ""
                 let item = NSMenuItem(
                     title: "[T\(row.tier)] \(row.name)\(rateStr)\(medStr)\(qTag)",
@@ -138,7 +138,7 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         // Auto-failover controls
-        let autoItem = NSMenuItem(title: "🔄 自动故障恢复（连续 3 轮双目标超时触发）", action: #selector(onToggleAuto), keyEquivalent: "")
+        let autoItem = NSMenuItem(title: "🔄 自动故障恢复（持续超时或严重卡顿时轮换）", action: #selector(onToggleAuto), keyEquivalent: "")
         autoItem.target = self
         autoItem.state = st.auto_enabled ? .on : .off
         menu.addItem(autoItem)
@@ -191,9 +191,7 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onRecoverNow() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            let result = self.engine.recoverNow()
-            self.engine.notifyUser(title: "AutoAstrill", subtitle: "一键恢复", body: result.message)
+            _ = self?.engine.recoverNow(maxAttempts: 12, budgetSec: 90.0)
         }
     }
 
@@ -204,9 +202,7 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func onSwitchFavorite(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            let result = self.engine.switchSingle(target: name)
-            self.engine.notifyUser(title: "AutoAstrill", subtitle: "切换收藏", body: result.message)
+            _ = self?.engine.switchSingle(target: name)
         }
     }
 
@@ -215,17 +211,17 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.messageText = "空闲整理收藏节点"
         let ret = engine.lastKnownFavorite()
-        let after = ret.map { "完成后尝试回切最近推断的节点 \($0)。" } ?? "当前节点未知，结束后将停在最后测试的节点。"
-        alert.informativeText = "将依次切换最多 8 个收藏，可能中断当前连接。" + after + "取消后停止后续点击。"
+        let after = ret.map { "完成后尝试回切最近推断的节点 \($0)。" } ?? "当前节点未知，结束后将停在最后测试的节点（若找到可用节点）。"
+        alert.informativeText = "将依次实测最多 10 个未隔离收藏（每个约 3～8 秒，超时节点自动隔离 15 分钟），期间会切换当前连接。\n" + after
         alert.addButton(withTitle: "开始测速")
         alert.addButton(withTitle: "取消")
         if alert.runModal() == .alertFirstButtonReturn {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self = self else { return }
-                let result = self.engine.scanFavorites(limit: 8, returnTo: ret)
+                let result = self.engine.scanFavorites(limit: 10, returnTo: ret)
                 let count = result.tested.filter(\.ok).count
-                let summary = "测试 \(result.tested.count) 个，确认可用 \(count) 个。" + (result.returned_ok == false ? "未确认回切。" : "")
-                self.engine.notifyUser(title: "AutoAstrill", subtitle: "整理收藏", body: result.message ?? summary)
+                let summary = result.message ?? "测试 \(result.tested.count) 个，可用 \(count) 个。"
+                self.engine.notifyUser(title: "AutoAstrill 整理收藏完成", subtitle: "可用 \(count)/\(result.tested.count)", body: summary)
             }
         }
     }

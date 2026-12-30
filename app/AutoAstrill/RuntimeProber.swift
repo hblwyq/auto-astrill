@@ -175,44 +175,66 @@ class RuntimeProber {
         }
 
         let localStatus = checkLocalControl()
-        let proxyURL = "http://127.0.0.1:\(port)"
-        let reqTimeout = timeoutOverride ?? 4.0
-        let budget = 8.0
-
-        var targets: [TargetProbeInfo] = []
-        var roundIncomplete = false
-        for spec in targetURLs {
-            let elapsed = monotonicNow() - m0
-            if budget - elapsed < 0.5 {
-                roundIncomplete = true
-                break
-            }
-            let tOut = min(reqTimeout, max(0.5, budget - elapsed - (checkTrace ? 1.0 : 0)))
-            let (res, _) = runCurl(
-                alias: spec.alias,
-                url: spec.url,
-                host: spec.host,
-                expectedCode: spec.code,
-                expectedContains: "",
-                timeoutSec: tOut,
-                proxyURL: proxyURL,
-                captureBody: false
+        if localStatus != "ok" {
+            let round = ProbeRoundInfo(
+                mode: runtime.mode,
+                proxy_port: port,
+                path_ambiguous: false,
+                local_control: localStatus,
+                targets: [],
+                all_targets_ok: false,
+                all_targets_timed_out: false,
+                round_incomplete: false,
+                elapsed_ms: (monotonicNow() - m0) * 1000.0,
+                exit_changed_since_prev: false,
+                timestamp: ts
             )
-            targets.append(res)
+            return (round, nil)
         }
+
+        let proxyURL = "http://127.0.0.1:\(port)"
+        let reqTimeout = max(1.0, timeoutOverride ?? 4.0)
+
+        // Run the two lightweight HTTPS 204 probes concurrently so neither target starves
+        // the other and dead nodes fail in ~reqTimeout instead of 2x reqTimeout.
+        var results = Array<TargetProbeInfo?>(repeating: nil, count: targetURLs.count)
+        let lock = NSLock()
+        let group = DispatchGroup()
+        for (idx, spec) in targetURLs.enumerated() {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let (res, _) = self.runCurl(
+                    alias: spec.alias,
+                    url: spec.url,
+                    host: spec.host,
+                    expectedCode: spec.code,
+                    expectedContains: "",
+                    timeoutSec: reqTimeout,
+                    proxyURL: proxyURL,
+                    captureBody: false
+                )
+                lock.lock()
+                results[idx] = res
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.wait()
+        let targets = results.compactMap { $0 }
+        let roundIncomplete = targets.count < targetURLs.count
 
         var exitFP: String?
         var exitChanged = false
         let allOkNow = targets.count >= 2 && targets.allSatisfy(\.ok) && !roundIncomplete
-        if (checkTrace || allOkNow) && (monotonicNow() - m0) <= budget - 0.5 {
-            let rem = min(reqTimeout, budget - (monotonicNow() - m0))
+        if checkTrace || allOkNow {
+            let traceTimeout = min(2.5, reqTimeout)
             let (tr, body) = runCurl(
                 alias: "trace-diag",
                 url: traceURL,
                 host: "www.cloudflare.com",
                 expectedCode: 200,
                 expectedContains: "ip=",
-                timeoutSec: rem,
+                timeoutSec: traceTimeout,
                 proxyURL: proxyURL,
                 captureBody: true
             )
@@ -225,10 +247,8 @@ class RuntimeProber {
         }
 
         let allOk = targets.count >= 2 && targets.allSatisfy(\.ok) && !roundIncomplete
-        let allTimedOut = targets.count >= 2 && !roundIncomplete && (
-            targets.allSatisfy { timeoutErrorKinds.contains($0.error_kind) }
-
-        )
+        let allTimedOut = targets.count >= 2 && !roundIncomplete
+            && targets.allSatisfy { timeoutErrorKinds.contains($0.error_kind) }
 
         let round = ProbeRoundInfo(
             mode: runtime.mode,
@@ -244,6 +264,10 @@ class RuntimeProber {
             timestamp: ts
         )
         return (round, exitFP)
+    }
+
+    func isTimeoutKind(_ kind: String) -> Bool {
+        timeoutErrorKinds.contains(kind)
     }
 
     func isNonSwitchable(_ round: ProbeRoundInfo) -> String? {
@@ -408,6 +432,10 @@ class RuntimeProber {
         }
         if done.wait(timeout: .now() + timeout) == .timedOut {
             proc.terminate()
+            if done.wait(timeout: .now() + 0.3) == .timedOut {
+                kill(proc.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 0.3)
+            }
             return (124, "", "process timeout")
         }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()

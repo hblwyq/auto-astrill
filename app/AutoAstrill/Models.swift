@@ -56,12 +56,33 @@ struct PersistedState: Codable {
     var schema_version: Int = 2
     var current_node: String? = nil
     var last_switch_at: Double = 0.0
+    var wave_cooldown_until: Double = 0.0
     var consecutive_round_failures: Int = 0
+    var consecutive_degraded_rounds: Int = 0
+    var consecutive_severe_slow_rounds: Int = 0
     var incident: IncidentState? = nil
     var nodes: [String: NodeHealthRecord] = [:]
     var auto_enabled: Bool = false
     var paused_until: Double = 0.0
     var watched_site_url: String = ""
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schema_version = (try? c.decodeIfPresent(Int.self, forKey: .schema_version)) ?? 2
+        current_node = try? c.decodeIfPresent(String.self, forKey: .current_node)
+        last_switch_at = (try? c.decodeIfPresent(Double.self, forKey: .last_switch_at)) ?? 0.0
+        wave_cooldown_until = (try? c.decodeIfPresent(Double.self, forKey: .wave_cooldown_until)) ?? 0.0
+        consecutive_round_failures = (try? c.decodeIfPresent(Int.self, forKey: .consecutive_round_failures)) ?? 0
+        consecutive_degraded_rounds = (try? c.decodeIfPresent(Int.self, forKey: .consecutive_degraded_rounds)) ?? 0
+        consecutive_severe_slow_rounds = (try? c.decodeIfPresent(Int.self, forKey: .consecutive_severe_slow_rounds)) ?? 0
+        incident = try? c.decodeIfPresent(IncidentState.self, forKey: .incident)
+        nodes = (try? c.decodeIfPresent([String: NodeHealthRecord].self, forKey: .nodes)) ?? [:]
+        auto_enabled = (try? c.decodeIfPresent(Bool.self, forKey: .auto_enabled)) ?? false
+        paused_until = (try? c.decodeIfPresent(Double.self, forKey: .paused_until)) ?? 0.0
+        watched_site_url = (try? c.decodeIfPresent(String.self, forKey: .watched_site_url)) ?? ""
+    }
 }
 
 struct RuntimeInfo: Codable {
