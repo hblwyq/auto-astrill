@@ -18,6 +18,7 @@ swiftc -module-cache-path "$ROOT_DIR/dist/ModuleCache" -O -swift-version 5 \
   "$SRC_DIR/Models.swift" \
   "$SRC_DIR/AstrillAX.swift" \
   "$SRC_DIR/RuntimeProber.swift" \
+  "$SRC_DIR/ToastNotifier.swift" \
   "$SRC_DIR/CoreEngine.swift" \
   "$SRC_DIR/ControlServer.swift" \
   "$SRC_DIR/main.swift" \

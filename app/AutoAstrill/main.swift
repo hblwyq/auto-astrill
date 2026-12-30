@@ -3,6 +3,7 @@ import ApplicationServices
 
 final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
     private let engine = CoreEngine()
+    private let toast = ToastNotifier()
     private var server: ControlServer?
     private var statusItem: NSStatusItem!
     private let headless: Bool
@@ -18,6 +19,9 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
             rebuildMenu()
             engine.setUpdateHandler { [weak self] in
                 self?.updateTitleAndMenu()
+            }
+            engine.setNotifyHandler { [weak self] title, subtitle, body in
+                self?.toast.show(title: title, subtitle: subtitle, body: body)
             }
         }
 
@@ -53,7 +57,7 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
             let ms = Int(r.primaryRttMs ?? 0)
             btn.title = snap.auto_enabled ? "🟢 \(ms)ms · 自动" : "🟢 \(ms)ms"
         } else if snap.consecutive_round_failures > 0 {
-            btn.title = "🔴 \(snap.consecutive_round_failures)/2"
+            btn.title = "🔴 \(snap.consecutive_round_failures)/3"
         } else {
             btn.title = "🟡 检测中"
         }
@@ -159,11 +163,17 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
 
         // Permissions, utilities & login item
         let axItem = NSMenuItem(
-            title: st.ax_trusted ? "✅ 辅助功能权限：已授权（任意终端免权限调用）" : "⚠️ 辅助功能权限：未授权（点击立即授权）",
+            title: st.ax_trusted ? "✅ 辅助功能权限：已授权（任意终端免权限调用）" : "⚠️ 辅助功能权限：未授权（点击打开系统设置）",
             action: #selector(onRequestAXPermission), keyEquivalent: ""
         )
         axItem.target = self
         menu.addItem(axItem)
+
+        if !st.ax_trusted {
+            let recheckAX = NSMenuItem(title: "🔄 重新检测辅助功能权限", action: #selector(onRecheckAXPermission), keyEquivalent: "")
+            recheckAX.target = self
+            menu.addItem(recheckAX)
+        }
 
         let probeItem = NSMenuItem(title: "🩺 立即执行一次双目标探测", action: #selector(onProbeNow), keyEquivalent: "p")
         probeItem.target = self
@@ -191,7 +201,7 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onRecoverNow() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = self?.engine.recoverNow(maxAttempts: 12, budgetSec: 90.0)
+            _ = self?.engine.recoverNow(maxAttempts: 8, budgetSec: 90.0)
         }
     }
 
@@ -212,13 +222,13 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = "空闲整理收藏节点"
         let ret = engine.lastKnownFavorite()
         let after = ret.map { "完成后尝试回切最近推断的节点 \($0)。" } ?? "当前节点未知，结束后将停在最后测试的节点（若找到可用节点）。"
-        alert.informativeText = "将依次实测最多 10 个未隔离收藏（每个约 3～8 秒，超时节点自动隔离 15 分钟），期间会切换当前连接。\n" + after
+        alert.informativeText = "将依次实测最多 8 个未隔离收藏（每个约 3～13 秒，超时节点自动隔离 15 分钟），期间会切换当前连接。\n" + after
         alert.addButton(withTitle: "开始测速")
         alert.addButton(withTitle: "取消")
         if alert.runModal() == .alertFirstButtonReturn {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self = self else { return }
-                let result = self.engine.scanFavorites(limit: 10, returnTo: ret)
+                let result = self.engine.scanFavorites(limit: 8, returnTo: ret)
                 let count = result.tested.filter(\.ok).count
                 let summary = result.message ?? "测试 \(result.tested.count) 个，可用 \(count) 个。"
                 self.engine.notifyUser(title: "AutoAstrill 整理收藏完成", subtitle: "可用 \(count)/\(result.tested.count)", body: summary)
@@ -247,10 +257,21 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func onRequestAXPermission() {
-        _ = engine.ax.requestPermission()
+        // Open System Settings directly without spamming AXIsProcessTrustedWithOptions(prompt:)
+        // simultaneously (which can cause macOS TCC to immediately flip a stale ad-hoc toggle).
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+        for delay in [2.0, 5.0, 10.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.engine.refreshFavoritesAsync()
+                self?.updateTitleAndMenu()
+            }
+        }
+    }
+
+    @objc private func onRecheckAXPermission() {
+        engine.refreshFavoritesAsync()
         updateTitleAndMenu()
     }
 

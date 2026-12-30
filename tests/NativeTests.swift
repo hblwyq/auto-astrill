@@ -98,22 +98,27 @@ final class FakeProber: RuntimeProber {
         ax.denyTarget = nil
 
         p.step = "4"
-        // 4. Auto-recovery triggers on 3 consecutive half-dead rounds (1 target timeout) and skips quarantined A/B/C -> picks D!
+        // 4. Single-target timeout while the other target is healthy (<2500ms) must NOT trigger auto-recovery!
         ax.clicks.removeAll()
         precondition(e.handleAutoControl(subcommand: "on").0)
-        p.samples = [(28, 0, nil), (28, 0, nil), (28, 0, nil), (0, 0, "fp-D")]
+        p.samples = [(28, 0, nil), (28, 0, nil), (28, 0, nil), (28, 0, nil)]
+        for _ in 0..<4 { e.runMonitorTick() }
+        precondition(ax.clicks.isEmpty, "Single-target timeout with healthy surviving target must NOT auto-switch")
+
+        // 4b. Auto-recovery triggers on 3 consecutive dual-timeout rounds (skipping quarantined A/B/C -> picks D!)
+        p.samples = [(28, 28, nil), (28, 28, nil), (28, 28, nil), (0, 0, "fp-D")]
         for _ in 0..<3 { e.runMonitorTick() }
-        precondition(ax.clicks == ["D"], "Expected auto-recovery on 3 half-dead rounds to skip A/B/C and switch to D, got \(ax.clicks)")
-        precondition(e.statusSnapshot().cooldown_remaining_sec > 0)
+        precondition(ax.clicks == ["D"], "Expected auto-recovery on 3 dual-timeout rounds to skip A/B/C and switch to D, got \(ax.clicks)")
+        precondition(e.statusSnapshot().cooldown_remaining_sec > 590, "Expected 10-minute post-recovery cooldown")
 
         p.step = "5"
-        // 5. Clear quarantine, verify 1 dual-timeout does NOT switch yet, cert error resets streak!
+        // 5. Clear quarantine, verify 1 or 2 dual-timeouts do NOT switch yet, cert error resets streak!
         _ = e.handleAutoControl(subcommand: "clear-quarantine")
         let e2 = engine()
         ax.clicks.removeAll()
-        p.samples = [(28, 28, nil)]
-        e2.runMonitorTick()
-        precondition(e2.statusSnapshot().consecutive_round_failures == 1 && ax.clicks.isEmpty)
+        p.samples = [(28, 28, nil), (28, 28, nil)]
+        e2.runMonitorTick(); e2.runMonitorTick()
+        precondition(e2.statusSnapshot().consecutive_round_failures == 2 && ax.clicks.isEmpty)
         // Cert error resets consecutive timeout streak!
         p.samples = [(60, 60, nil)]
         e2.runMonitorTick()

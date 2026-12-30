@@ -630,7 +630,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw.set_defaults(func=_cmd_switch)
 
     p_rec = sub.add_parser("recover", help="一键恢复网络：先复查当前节点，异常/卡顿时按排名顺延切换收藏节点")
-    p_rec.add_argument("--max-attempts", type=int, default=12, help="最多尝试节点数（默认 12）")
+    p_rec.add_argument("--max-attempts", type=int, default=8, help="最多尝试节点数（默认 8）")
     p_rec.add_argument("--budget", type=float, default=90.0, help="恢复时间预算（秒，默认 90）")
     p_rec.add_argument("--force", action="store_true", help="即使当前节点可通也强制切换到更优候选")
     p_rec.add_argument("--dry-run", action="store_true", help="仅预演候选列表，不点击")
@@ -638,7 +638,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.set_defaults(func=_cmd_recover)
 
     p_scan = sub.add_parser("scan", help="空闲时主动整理收藏节点：逐个测试前 N 个收藏并更新真实排名")
-    p_scan.add_argument("--limit", type=int, default=10, help="测试前 N 个收藏节点（默认 10）")
+    p_scan.add_argument("--limit", type=int, default=8, help="测试前 N 个收藏节点（默认 8）")
     p_scan.add_argument("--return-to", help="测速完成后回切到指定收藏节点名称")
     p_scan.add_argument("--json", action="store_true")
     p_scan.set_defaults(func=_cmd_scan)

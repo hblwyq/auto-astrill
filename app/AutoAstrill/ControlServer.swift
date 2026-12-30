@@ -212,7 +212,7 @@ final class ControlServer {
             return IPCResponse(ok: res.ok, data: .fromEncodable(res), error: res.ok ? nil : res.message, message: res.message)
 
         case "recover":
-            let maxAttempts = params["max_attempts"]?.intValue ?? 12
+            let maxAttempts = params["max_attempts"]?.intValue ?? 8
             let budget = params["budget_sec"]?.doubleValue ?? 90.0
             let dryRun = params["dry_run"]?.boolValue ?? false
             let force = params["force"]?.boolValue ?? false
@@ -226,7 +226,7 @@ final class ControlServer {
                 default: return invalid()
                 }
             }
-            let limit = params["limit"]?.intValue ?? 10
+            let limit = params["limit"]?.intValue ?? 8
             let returnTo = params["return_to"]?.stringValue
             let res = engine.scanFavorites(limit: limit, returnTo: returnTo)
             return IPCResponse(ok: res.ok, data: .fromEncodable(res), error: res.message, message: res.message)

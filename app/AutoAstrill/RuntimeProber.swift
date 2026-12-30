@@ -193,7 +193,7 @@ class RuntimeProber {
         }
 
         let proxyURL = "http://127.0.0.1:\(port)"
-        let reqTimeout = max(1.0, timeoutOverride ?? 4.0)
+        let reqTimeout = max(1.0, timeoutOverride ?? 5.0)
 
         // Run the two lightweight HTTPS 204 probes concurrently so neither target starves
         // the other and dead nodes fail in ~reqTimeout instead of 2x reqTimeout.
@@ -227,7 +227,7 @@ class RuntimeProber {
         var exitChanged = false
         let allOkNow = targets.count >= 2 && targets.allSatisfy(\.ok) && !roundIncomplete
         if checkTrace || allOkNow {
-            let traceTimeout = min(2.5, reqTimeout)
+            let traceTimeout = min(3.5, reqTimeout)
             let (tr, body) = runCurl(
                 alias: "trace-diag",
                 url: traceURL,

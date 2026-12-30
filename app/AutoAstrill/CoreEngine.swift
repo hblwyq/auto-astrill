@@ -30,9 +30,10 @@ final class CoreEngine {
     private var busyTaskName: String? = nil
     private var cancelRequested: Bool = false
     private var onStateUpdated: (() -> Void)?
+    private var onNotify: ((String, String, String) -> Void)?
 
     init(runtimeDir: URL? = nil, ax: AstrillAXController = AstrillAXController(), prober: RuntimeProber = RuntimeProber(),
-         settle: @escaping () -> Void = { Thread.sleep(forTimeInterval: 1.5) }) {
+         settle: @escaping () -> Void = { Thread.sleep(forTimeInterval: 2.5) }) {
         self.settle = settle
         self.ax = ax
         self.prober = prober
@@ -55,6 +56,10 @@ final class CoreEngine {
 
     func setUpdateHandler(_ handler: @escaping () -> Void) {
         self.onStateUpdated = handler
+    }
+
+    func setNotifyHandler(_ handler: @escaping (String, String, String) -> Void) {
+        self.onNotify = handler
     }
 
     // MARK: - Persistence & Single-Writer Lock
@@ -154,14 +159,8 @@ final class CoreEngine {
     }
 
     func notifyUser(title: String, subtitle: String, body: String) {
-        guard Bundle.main.bundleIdentifier == "org.autoastrill.menubar", !CommandLine.arguments.contains("--headless") else { return }
-        let script = "on run argv\n display notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv)\nend run"
-        DispatchQueue.global(qos: .utility).async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", script, title, subtitle, String(body.prefix(160))]
-            try? p.run()
-        }
+        guard !CommandLine.arguments.contains("--headless"), let cb = onNotify else { return }
+        cb(title, subtitle, String(body.prefix(160)))
     }
 
     // MARK: - Lifecycle & Periodic Monitor
@@ -297,7 +296,7 @@ final class CoreEngine {
 
     private func cooldownRemainingLocked(now: Double) -> Double {
         guard state.last_switch_at > 0 else { return 0.0 }
-        return max(0.0, 300.0 - (now - state.last_switch_at))
+        return max(0.0, 600.0 - (now - state.last_switch_at))
     }
 
     // MARK: - Periodic Background Tick (V2 Automatic Failover)
@@ -342,8 +341,8 @@ final class CoreEngine {
                 incident_id: UUID().uuidString,
                 started_at: now,
                 attempts_used: 0,
-                max_attempts: 8,
-                budget_sec: 75.0,
+                max_attempts: 4,
+                budget_sec: 60.0,
                 tried_nodes: [],
                 last_error: ""
             )
@@ -411,13 +410,13 @@ final class CoreEngine {
                 rec.ewma_rtt_ms = rec.ewma_rtt_ms == nil ? rtt : (0.35 * rtt + 0.65 * rec.ewma_rtt_ms!)
             }
             state.nodes[nodeKey] = rec
-            if let rtt = round.primaryRttMs, rtt >= 2500.0 {
+            if let rtt = round.primaryRttMs, rtt >= 3500.0 {
                 state.consecutive_severe_slow_rounds += 1
-                if state.consecutive_severe_slow_rounds >= 5 {
+                if state.consecutive_severe_slow_rounds >= 6 {
                     triggerReason = "连续 \(state.consecutive_severe_slow_rounds) 轮严重卡顿（\(Int(rtt)) ms）"
                 } else {
-                    scheduleFastRecheck(severeSlow: true)
-                    return ("alert_slow", "连接严重偏慢（\(Int(rtt)) ms，第 \(state.consecutive_severe_slow_rounds)/5 轮），继续观察", false, [])
+                    scheduleFastRecheck(delay: 10.0, severeSlow: true)
+                    return ("alert_slow", "连接严重偏慢（\(Int(rtt)) ms，第 \(state.consecutive_severe_slow_rounds)/6 轮），继续观察", false, [])
                 }
             } else {
                 state.consecutive_severe_slow_rounds = 0
@@ -440,20 +439,27 @@ final class CoreEngine {
             rec.last_error_kind = round.targets.first?.error_kind ?? "timeout"
             state.nodes[nodeKey] = rec
 
-            if state.consecutive_round_failures < 2 {
-                scheduleFastRecheck()
-                return ("degraded", "双目标超时（第 \(state.consecutive_round_failures)/2 轮），加速复检中", false, [])
+            if state.consecutive_round_failures < 3 {
+                scheduleFastRecheck(delay: 5.0)
+                return ("degraded", "双目标超时（第 \(state.consecutive_round_failures)/3 轮），5 秒后复检", false, [])
             }
             triggerReason = "连续 \(state.consecutive_round_failures) 轮双目标超时"
         } else if round.targets.contains(where: { prober.isTimeoutKind($0.error_kind) }) {
-            // Half-dead node: one target timed out while local control == ok
-            state.consecutive_degraded_rounds += 1
-            state.consecutive_severe_slow_rounds = 0
-            if state.consecutive_degraded_rounds < 3 {
-                scheduleFastRecheck(degraded: true)
-                return ("alert_site", "单目标超时（连续第 \(state.consecutive_degraded_rounds)/3 轮），加速复检中", false, [])
+            // Only count single-target timeout toward auto-recovery if the surviving target is ALSO severely slow (>=2500ms).
+            // A healthy surviving target (<2500ms) stays connected and only alerts!
+            let survivingSlow = round.targets.contains(where: { $0.ok && $0.total_ms >= 2500.0 })
+            if survivingSlow {
+                state.consecutive_degraded_rounds += 1
+                if state.consecutive_degraded_rounds < 5 {
+                    scheduleFastRecheck(delay: 10.0, degraded: true)
+                    return ("alert_site", "单目标超时且另一目标偏慢（连续第 \(state.consecutive_degraded_rounds)/5 轮），继续观察", false, [])
+                }
+                triggerReason = "连续 \(state.consecutive_degraded_rounds) 轮单目标超时且另一目标严重偏慢"
+            } else {
+                state.consecutive_degraded_rounds = 0
+                state.consecutive_severe_slow_rounds = 0
+                return ("alert_site", "单目标超时、另一目标正常，保持当前节点不切换", false, [])
             }
-            triggerReason = "连续 \(state.consecutive_degraded_rounds) 轮单目标超时（节点半断开）"
         } else {
             state.consecutive_degraded_rounds = 0
             state.consecutive_severe_slow_rounds = 0
@@ -482,29 +488,32 @@ final class CoreEngine {
         if let cur = state.current_node { excl.insert(cur) }
         if let inc = state.incident { excl.formUnion(inc.tried_nodes) }
         let names = liveFavorites
+        guard !names.isEmpty else {
+            return ("missing_favorites", "未读取到收藏节点（请检查辅助功能权限）", false, [])
+        }
         let ranked = names.filter { !excl.contains($0) }.map { rankingRowLocked(for: $0, now: now) }
             .filter { $0.quarantined_remaining_sec == 0 }
             .sorted(by: Self.ranksBefore)
         guard let best = ranked.first else {
             return ("exhausted", "所有收藏节点均在隔离中，可点击「清除隔离状态」或稍后自动重试", false, [])
         }
-        let maxWave = state.incident?.max_attempts ?? 8
+        let maxWave = state.incident?.max_attempts ?? 4
         let usedWave = state.incident?.attempts_used ?? 0
         let remAttempts = max(1, maxWave - usedWave)
         let picks = Array(ranked.prefix(remAttempts).map(\.name))
         return ("switch", "\(reason)，自动切换至 \(best.name)（本波最多 \(picks.count) 个）", true, picks)
     }
 
-    private func scheduleFastRecheck(degraded: Bool = false, severeSlow: Bool = false) {
+    private func scheduleFastRecheck(delay: Double = 5.0, degraded: Bool = false, severeSlow: Bool = false) {
         guard monitoring else { return }
         let epoch = generation
-        workQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+        workQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self else { return }
             let shouldRun = self.stateQueue.sync { () -> Bool in
                 guard self.generation == epoch else { return false }
-                if degraded { return (1...2).contains(self.state.consecutive_degraded_rounds) }
-                if severeSlow { return (1...4).contains(self.state.consecutive_severe_slow_rounds) }
-                return self.state.consecutive_round_failures == 1
+                if degraded { return (1...4).contains(self.state.consecutive_degraded_rounds) }
+                if severeSlow { return (1...5).contains(self.state.consecutive_severe_slow_rounds) }
+                return (1...2).contains(self.state.consecutive_round_failures)
             }
             if shouldRun { self.runMonitorTick() }
         }
@@ -523,7 +532,7 @@ final class CoreEngine {
 
         func closeWaveIfAutomatic(_ now: Double) {
             guard automatic else { return }
-            state.wave_cooldown_until = now + 180.0
+            state.wave_cooldown_until = now + 600.0
             state.incident = nil
             saveStateLocked()
         }
@@ -588,21 +597,21 @@ final class CoreEngine {
             let rt = prober.detectRuntime()
             guard aligned(rt) else { return result("switch_user_aborted", "代理路径已变化") }
 
-            // Fast concurrent dual-target verify (3.0s per target, at most 1 quick retry on timeout -> ~7.5s max/dead node!)
-            var (round, fp) = prober.runProbeRound(runtime: rt, preExitFingerprint: baseline, timeoutOverride: 3.0, checkTrace: true)
+            // Evening-peak-friendly concurrent dual-target verify (5.0s per target, at most 1 retry on timeout)
+            var (round, fp) = prober.runProbeRound(runtime: rt, preExitFingerprint: baseline, timeoutOverride: 5.0, checkTrace: true)
             if round.local_control != "ok" {
                 if !confirmLocalControlOK() {
                     attempts.append(AttemptSummary(to_node: target, control_succeeded: true, dual_verify_ok: false,
                         exit_changed: nil, recovery_ms: (prober.monotonicNow() - start) * 1000, detail: "本地网络对照异常"))
                     return result("pause_local_offline", "本地网络对照异常，停止切换且不隔离节点")
                 }
-                (round, fp) = prober.runProbeRound(runtime: rt, preExitFingerprint: baseline, timeoutOverride: 3.0, checkTrace: true)
+                (round, fp) = prober.runProbeRound(runtime: rt, preExitFingerprint: baseline, timeoutOverride: 5.0, checkTrace: true)
             } else if round.all_targets_timed_out && !round.round_incomplete &&
-                prober.monotonicNow() < min(start + 7.5, deadline - 1.5) {
+                prober.monotonicNow() < min(start + 12.0, deadline - 2.0) {
                 guard !cancelled, aligned(prober.detectRuntime()) else {
                     return result("switch_user_aborted", "复验已中止")
                 }
-                (round, fp) = prober.runProbeRound(runtime: rt, preExitFingerprint: baseline, timeoutOverride: 3.0, checkTrace: true)
+                (round, fp) = prober.runProbeRound(runtime: rt, preExitFingerprint: baseline, timeoutOverride: 5.0, checkTrace: true)
             }
 
             let elapsed = (prober.monotonicNow() - start) * 1000
@@ -734,7 +743,7 @@ final class CoreEngine {
     func runProbeNow() -> ProbeRoundInfo {
         let rt = prober.detectRuntime()
         let (prev, epoch) = stateQueue.sync { (lastExitFingerprint, generation) }
-        let (round, newFP) = prober.runProbeRound(runtime: rt, preExitFingerprint: prev, timeoutOverride: 4.0, checkTrace: false)
+        let (round, newFP) = prober.runProbeRound(runtime: rt, preExitFingerprint: prev, timeoutOverride: 5.0, checkTrace: false)
         stateQueue.sync {
             guard generation == epoch, busyTaskName == nil else { return }
             if round.exit_changed_since_prev || lastRuntime?.effective_proxy_port != rt.effective_proxy_port { state.current_node = nil }
@@ -746,14 +755,14 @@ final class CoreEngine {
         return round
     }
 
-    func recoverNow(maxAttempts: Int = 12, budgetSec: Double = 90, dryRun: Bool = false, force: Bool = false) -> SwitchAPIResult {
+    func recoverNow(maxAttempts: Int = 8, budgetSec: Double = 90, dryRun: Bool = false, force: Bool = false) -> SwitchAPIResult {
         guard begin("一键恢复网络") else { return busy }
         defer { finish() }
         updateBusyLabel("正在检测当前节点...")
         let start = prober.monotonicNow()
         let rt = prober.detectRuntime()
         let prev = stateQueue.sync { lastExitFingerprint }
-        let (round, fp) = prober.runProbeRound(runtime: rt, preExitFingerprint: prev, timeoutOverride: 3.5, checkTrace: true)
+        let (round, fp) = prober.runProbeRound(runtime: rt, preExitFingerprint: prev, timeoutOverride: 5.0, checkTrace: true)
         guard rt.mode == "openweb", !rt.path_ambiguous, round.local_control == "ok", !round.round_incomplete, round.targets.count >= 2 else {
             return SwitchAPIResult(ok: false, action: "paused", message: "代理路径、本地对照或探测异常，未切换", attempts: [])
         }
@@ -819,7 +828,7 @@ final class CoreEngine {
         return res
     }
 
-    func scanFavorites(limit: Int = 10, returnTo: String? = nil) -> ScanAPIResult {
+    func scanFavorites(limit: Int = 8, returnTo: String? = nil) -> ScanAPIResult {
         var tested: [ScanItem] = []
         func failed(_ message: String) -> ScanAPIResult {
             ScanAPIResult(message: message, ok: false, tested: tested, returned_to: nil, returned_ok: nil)
@@ -832,7 +841,7 @@ final class CoreEngine {
         let targets = rankedFavorites().prefix(max(0, limit)).map(\.name)
         guard !targets.isEmpty else { return failed("无未隔离的可用收藏") }
         let rt = prober.detectRuntime()
-        let (initial, initialFP) = prober.runProbeRound(runtime: rt, preExitFingerprint: nil, timeoutOverride: 3.0, checkTrace: true)
+        let (initial, initialFP) = prober.runProbeRound(runtime: rt, preExitFingerprint: nil, timeoutOverride: 5.0, checkTrace: true)
         guard rt.mode == "openweb", !rt.path_ambiguous, initial.local_control == "ok" else {
             return failed("请先检查代理路径和本地对照网络")
         }
@@ -840,7 +849,7 @@ final class CoreEngine {
         let id = UUID().uuidString
         for (idx, name) in targets.enumerated() {
             if cancelled { return failed("测速已取消") }
-            let res = executeAttemptSequence(candidates: [name], incidentId: id, budgetSec: 12,
+            let res = executeAttemptSequence(candidates: [name], incidentId: id, budgetSec: 18,
                 preExitFP: fp, expectedPort: rt.effective_proxy_port, progressOverride: "测速 \(idx + 1)/\(targets.count)：\(name)")
             let rtt = stateQueue.sync { lastRound?.primaryRttMs }
             let confirmed = res.action == "switch_verified"
@@ -857,7 +866,7 @@ final class CoreEngine {
             if cancelled { return failed("操作已取消") }
             if lastKnownFavorite() == ret && tested.last?.ok == true { returned = true }
             else {
-                let res = executeAttemptSequence(candidates: [ret], incidentId: id, budgetSec: 12,
+                let res = executeAttemptSequence(candidates: [ret], incidentId: id, budgetSec: 18,
                     preExitFP: fp, expectedPort: rt.effective_proxy_port, creditStats: false, progressOverride: "回切：\(ret)")
                 returned = res.action == "switch_verified"
             }
@@ -890,7 +899,7 @@ final class CoreEngine {
                 state.auto_enabled = true
                 state.paused_until = 0.0
                 guard saveStateLocked() else { return (false, lastStatusLine) }
-                return (true, "已开启自动故障恢复（连续 2 轮双超时 / 3 轮单目标超时 / 5 轮严重卡顿时自动轮换收藏）")
+                return (true, "已开启自动故障恢复（连续 3 轮双超时 / 5 轮半断开严重慢 / 6 轮 ≥3500ms 卡顿时自动轮换）")
             case "off":
                 state.auto_enabled = false
                 guard saveStateLocked() else { return (false, lastStatusLine) }
