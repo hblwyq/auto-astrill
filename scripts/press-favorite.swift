@@ -79,6 +79,7 @@ let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.a
 guard apps.count == 1 else { stop("Astrill 未运行或存在多个实例（数量：\(apps.count)）") }
 
 let app = AXUIElementCreateApplication(apps[0].processIdentifier)
+AXUIElementSetMessagingTimeout(app, 3.0)
 guard let bar = attr(app, "AXExtrasMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID() else {
     stop("无法读取 Astrill 状态栏菜单（AXExtrasMenuBar 不可用）")
 }

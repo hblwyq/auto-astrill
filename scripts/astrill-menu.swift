@@ -35,6 +35,7 @@ guard AXIsProcessTrusted() else { fail("Accessibility permission required") }
 let apps = NSRunningApplication.runningApplications(withBundleIdentifier:"com.astrill.astrill")
 guard apps.count == 1 else { fail("Expected one running Astrill app") }
 let app = AXUIElementCreateApplication(apps[0].processIdentifier)
+AXUIElementSetMessagingTimeout(app, 3.0)
 guard let bar = attr(app,"AXExtrasMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID() else { fail("No AXExtrasMenuBar") }
 let fav = "Favorite servers"
 let groups = [fav,"Americas","Europe","Asia","Africa"]

@@ -81,7 +81,7 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(nodeItem)
 
         let pathItem = NSMenuItem(
-            title: "路径：\(st.mode)  端口：\(st.proxy_port.map(String.init) ?? "无")  收藏：\(st.favorites_count) 个",
+            title: "路径：\(st.mode)  端口：\(st.proxy_port.map(String.init) ?? "无")  收藏：\(st.favorites_count) 个  精选：\(st.curated_count) 个",
             action: nil, keyEquivalent: ""
         )
         pathItem.isEnabled = false
@@ -94,6 +94,12 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(tItem)
         }
 
+        if !st.last_nightly_summary.isEmpty {
+            let nightlyLine = NSMenuItem(title: "上次整理：\(st.last_nightly_summary)", action: nil, keyEquivalent: "")
+            nightlyLine.isEnabled = false
+            menu.addItem(nightlyLine)
+        }
+
         menu.addItem(.separator())
 
         // Primary actions
@@ -102,13 +108,20 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
         recItem.isEnabled = (st.busy_task == nil)
         menu.addItem(recItem)
 
+        let discoverItem = NSMenuItem(title: "🔍 重新寻找可用节点（含地区）...", action: #selector(onDiscoverNodes), keyEquivalent: "d")
+        discoverItem.target = self
+        discoverItem.isEnabled = (st.busy_task == nil)
+        menu.addItem(discoverItem)
+
         let cancelItem = NSMenuItem(title: "⏹ 停止当前操作", action: #selector(onCancelTask), keyEquivalent: ".")
         cancelItem.target = self
         cancelItem.isEnabled = (st.busy_task != nil)
         menu.addItem(cancelItem)
 
-        // Dynamic Favorites submenu sorted by V2 Recovery-First ranking
-        let favMenuItem = NSMenuItem(title: "⭐ 切换收藏节点（共 \(st.favorites_count) 个）", action: nil, keyEquivalent: "")
+        // Dynamic Favorites + Curated submenu sorted by V2 Recovery-First ranking
+        let favTotal = st.favorites_count + (st.curated_count > 0 ? st.curated_count : 0)
+        let favMenuItem = NSMenuItem(title: "⭐ 切换收藏与精选节点（收藏 \(st.favorites_count) 个）", action: nil, keyEquivalent: "")
+        _ = favTotal
         let favSub = NSMenu()
         let rows = engine.rankedFavorites(includeQuarantined: true)
         if rows.isEmpty {
@@ -118,10 +131,11 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             for row in rows {
                 let qTag = row.quarantined_remaining_sec > 0 ? " [隔离 \(Int(row.quarantined_remaining_sec / 60))m]" : ""
+                let badge = (row.group != nil && row.group != "Favorite servers") ? "[精选·\(row.group!)] " : "[T\(row.tier)] "
                 let rateStr = row.recovery_attempts > 0 ? " · 切入\(row.recovery_successes)/\(row.recovery_attempts)" : " · 未测速"
                 let medStr = row.median_recovery_ms.map { " · \(String(format: "%.1f", $0 / 1000.0))s" } ?? ""
                 let item = NSMenuItem(
-                    title: "[T\(row.tier)] \(row.name)\(rateStr)\(medStr)\(qTag)",
+                    title: "\(badge)\(row.name)\(rateStr)\(medStr)\(qTag)",
                     action: #selector(onSwitchFavorite(_:)),
                     keyEquivalent: ""
                 )
@@ -134,18 +148,29 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
         favMenuItem.submenu = favSub
         menu.addItem(favMenuItem)
 
-        let scanItem = NSMenuItem(title: "📊 整理收藏节点（闲时测速）...", action: #selector(onScanFavorites), keyEquivalent: "")
+        let scanItem = NSMenuItem(title: "📊 整理前 8 个收藏节点...", action: #selector(onScanFavorites), keyEquivalent: "")
         scanItem.target = self
         scanItem.isEnabled = (st.busy_task == nil)
         menu.addItem(scanItem)
 
+        let curateItem = NSMenuItem(title: "🏆 全量整理并重选最优节点（约 5～8 分钟）...", action: #selector(onCurateNow), keyEquivalent: "")
+        curateItem.target = self
+        curateItem.isEnabled = (st.busy_task == nil)
+        menu.addItem(curateItem)
+
         menu.addItem(.separator())
 
-        // Auto-failover controls
-        let autoItem = NSMenuItem(title: "🔄 自动故障恢复（持续超时或严重卡顿时轮换）", action: #selector(onToggleAuto), keyEquivalent: "")
+        // Auto-failover & nightly schedule controls
+        let autoItem = NSMenuItem(title: "🔄 自动故障恢复（收藏 → 精选地区 → 自动清隔离重轮）", action: #selector(onToggleAuto), keyEquivalent: "")
         autoItem.target = self
         autoItem.state = st.auto_enabled ? .on : .off
         menu.addItem(autoItem)
+
+        let hh = String(format: "%02d:00", st.nightly_scan_hour)
+        let nightlyItem = NSMenuItem(title: "🌙 每日凌晨定时全量整理（\(hh)）", action: #selector(onToggleNightlySchedule), keyEquivalent: "")
+        nightlyItem.target = self
+        nightlyItem.state = st.nightly_scan_enabled ? .on : .off
+        menu.addItem(nightlyItem)
 
         let pauseItem = NSMenuItem(
             title: st.paused_remaining_sec > 0 ? "▶️ 立即恢复自动切换（暂停中）" : "⏸ 暂停自动切换 30 分钟",
@@ -234,6 +259,42 @@ final class AutoAstrillMenuAppDelegate: NSObject, NSApplicationDelegate {
                 self.engine.notifyUser(title: "AutoAstrill 整理收藏完成", subtitle: "可用 \(count)/\(result.tested.count)", body: summary)
             }
         }
+    }
+
+    @objc private func onDiscoverNodes() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "重新寻找可用节点（含地区服务器）"
+        alert.informativeText = "将依次测试收藏节点及精选地区优先池（最多 16 个，优先 Asia/Americas 的 China 优化与 Supercharged 线路），自动切到最快的可用节点，并将发现的地区节点加入 AutoAstrill 精选池。期间会切换当前连接。"
+        alert.addButton(withTitle: "开始寻找")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                _ = self?.engine.discoverWorkingNodes(limit: 16, regionalOnly: false, dryRun: false)
+            }
+        }
+    }
+
+    @objc private func onCurateNow() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "全量整理并重选最优节点"
+        alert.informativeText = "将对全部收藏节点 + 精选地区优先池逐一做双目标实测（约 5～8 分钟），更新延迟排名并把最优可用节点写入精选池，最后自动锁定到最快节点。期间会持续切换连接，可随时点「停止当前操作」。"
+        alert.addButton(withTitle: "开始全量整理")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                _ = self?.engine.runFullCuration(includeRegional: true, switchToBest: true, isScheduled: false)
+            }
+        }
+    }
+
+    @objc private func onToggleNightlySchedule() {
+        let snap = engine.statusSnapshot()
+        let sub = snap.nightly_scan_enabled ? "off" : "on"
+        let (_, msg, _) = engine.handleScheduleControl(subcommand: sub)
+        engine.notifyUser(title: "AutoAstrill", subtitle: "定时全量整理", body: msg)
+        updateTitleAndMenu()
     }
 
     @objc private func onToggleAuto() {

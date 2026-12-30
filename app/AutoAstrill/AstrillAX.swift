@@ -43,12 +43,54 @@ enum AXControlError: Error, LocalizedError {
 
 struct LiveFavoritesInfo {
     let favorites: [String]
+    let regionalEntries: [LiveServerEntry]
     let uniqueRegionalNames: Int
     let enabledPressEntries: Int
+
+    init(favorites: [String], regionalEntries: [LiveServerEntry] = [], uniqueRegionalNames: Int, enabledPressEntries: Int) {
+        self.favorites = favorites
+        self.regionalEntries = regionalEntries
+        self.uniqueRegionalNames = uniqueRegionalNames
+        self.enabledPressEntries = enabledPressEntries
+    }
 }
 
 class AstrillAXController {
     private let bundleId = "com.astrill.astrill"
+    private let axLock = NSLock()
+    static let allowedGroups: Set<String> = ["Favorite servers", "Asia", "Americas", "Europe", "Africa"]
+    static let regionalGroups: [String] = ["Asia", "Americas", "Europe", "Africa"]
+
+    /// Lower score = higher priority for curated regional fallback & discovery.
+    /// Returns nil for servers outside preferred priority regions to avoid blind clicking across 200+ random nodes.
+    static func regionalPriorityScore(group: String, name: String) -> Int? {
+        let lower = name.lowercased()
+        let isChinaOpt = lower.contains("for china") || lower.contains("china supercharged") || lower.contains("[china]")
+        let isSupercharged = lower.contains("supercharged")
+        let is10G = lower.contains("10g") || lower.contains("op1")
+        let isAsiaCore = ["hong kong", "japan", "singapore", "taiwan", "korea"].contains { lower.contains($0) }
+        let isUSWest = ["los angeles", "san jose", "seattle", "san francisco", "fremont"].contains { lower.contains($0) }
+
+        if group == "Asia" {
+            if isChinaOpt { return 10 }
+            if isSupercharged { return 20 }
+            if isAsiaCore && is10G { return 30 }
+            if isAsiaCore { return 40 }
+            return nil
+        }
+        if group == "Americas" {
+            if isChinaOpt { return 15 }
+            if isUSWest && isSupercharged { return 25 }
+            if isUSWest && is10G { return 35 }
+            if isUSWest { return 45 }
+            return nil
+        }
+        if group == "Europe" {
+            if isSupercharged || is10G { return 60 }
+            return nil
+        }
+        return nil
+    }
 
     func isProcessTrusted() -> Bool {
         AXIsProcessTrusted()
@@ -74,11 +116,20 @@ class AstrillAXController {
         attr(el, "AXChildren") as? [AXUIElement] ?? []
     }
 
+    private func childCount(_ el: AXUIElement) -> Int {
+        var count: CFIndex = 0
+        if AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &count) == .success {
+            return count
+        }
+        return children(el).count
+    }
+
     private func locateTrayRootMenu() -> Result<([AXUIElement], Bool), AXControlError> {
         guard isProcessTrusted() else { return .failure(.permissionDenied) }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
         guard apps.count == 1 else { return .failure(.astrillNotUniquelyRunning(apps.count)) }
         let app = AXUIElementCreateApplication(apps[0].processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 1.5)
         guard let bar = attr(app, "AXExtrasMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID() else {
             return .failure(.noTrayMenuBar)
         }
@@ -92,19 +143,22 @@ class AstrillAXController {
         return .success((root, isConnected && !isDisconnected))
     }
 
-    private func findFavoriteLeaf(in root: [AXUIElement], requireConnected: Bool, targetName: String) -> Result<AXUIElement, AXControlError> {
+    private func findLeaf(in root: [AXUIElement], group: String, requireConnected: Bool, targetName: String) -> Result<AXUIElement, AXControlError> {
         let hasToggleOff = root.contains { text($0, "AXRole") == "AXMenuItem" && text($0, "AXTitle") == "Toggle OFF" }
         let hasToggleOn = root.contains { text($0, "AXRole") == "AXMenuItem" && text($0, "AXTitle") == "Toggle ON" }
         if requireConnected && (!hasToggleOff || hasToggleOn) {
             return .failure(.astrillDisconnected)
         }
-        guard let favParent = root.first(where: { text($0, "AXRole") == "AXMenuItem" && text($0, "AXTitle") == "Favorite servers" }) else {
-            return .failure(.missingGroup("Favorite servers"))
+        guard Self.allowedGroups.contains(group) else {
+            return .failure(.missingGroup(group))
         }
-        guard let favMenu = children(favParent).first(where: { text($0, "AXRole") == "AXMenu" }) else {
-            return .failure(.missingGroup("Favorite servers submenu"))
+        guard let parent = root.first(where: { text($0, "AXRole") == "AXMenuItem" && text($0, "AXTitle") == group }) else {
+            return .failure(.missingGroup(group))
         }
-        let rows = children(favMenu).filter {
+        guard let subMenu = children(parent).first(where: { text($0, "AXRole") == "AXMenu" }) else {
+            return .failure(.missingGroup("\(group) submenu"))
+        }
+        let rows = children(subMenu).filter {
             text($0, "AXRole") == "AXMenuItem" && text($0, "AXTitle") == targetName && children($0).isEmpty
         }
         guard rows.count == 1 else {
@@ -122,6 +176,8 @@ class AstrillAXController {
     }
 
     func fetchLiveFavorites() -> Result<LiveFavoritesInfo, AXControlError> {
+        axLock.lock()
+        defer { axLock.unlock() }
         switch locateTrayRootMenu() {
         case .failure(let err):
             return .failure(err)
@@ -130,59 +186,67 @@ class AstrillAXController {
                   let favMenu = children(favParent).first(where: { text($0, "AXRole") == "AXMenu" }) else {
                 return .failure(.missingGroup("Favorite servers"))
             }
-            let favLeaves = children(favMenu).filter {
-                text($0, "AXRole") == "AXMenuItem" && !text($0, "AXTitle").isEmpty && children($0).isEmpty
-            }
             var favs: [String] = []
             var seen = Set<String>()
-            var pressableCount = 0
-            for item in favLeaves {
+            for item in children(favMenu) {
                 let name = text(item, "AXTitle")
+                guard !name.isEmpty, text(item, "AXRole") == "AXMenuItem", childCount(item) == 0 else { continue }
                 guard seen.insert(name).inserted else { return .failure(.ambiguousTarget(name)) }
-                var acts: CFArray?
-                if (attr(item, "AXEnabled") as? Bool) == true,
-                   AXUIElementCopyActionNames(item, &acts) == .success,
-                   (acts as? [String] ?? []).contains("AXPress") {
-                    favs.append(name)
-                    pressableCount += 1
-                }
+                favs.append(name)
             }
-            var regional = Set<String>()
-            for g in ["Americas", "Europe", "Asia", "Africa"] {
+            var regionalNames = Set<String>()
+            var regionalEntries: [LiveServerEntry] = []
+            var seenRegional = Set<String>()
+            for g in Self.regionalGroups {
                 if let p = root.first(where: { text($0, "AXRole") == "AXMenuItem" && text($0, "AXTitle") == g }),
                    let m = children(p).first(where: { text($0, "AXRole") == "AXMenu" }) {
-                    for row in children(m) where text(row, "AXRole") == "AXMenuItem" && children(row).isEmpty {
+                    for row in children(m) {
                         let t = text(row, "AXTitle")
-                        if !t.isEmpty { regional.insert(t) }
+                        guard !t.isEmpty, text(row, "AXRole") == "AXMenuItem", childCount(row) == 0 else { continue }
+                        regionalNames.insert(t)
+                        if seenRegional.insert(t).inserted {
+                            regionalEntries.append(LiveServerEntry(name: t, group: g))
+                        }
                     }
                 }
             }
-            return .success(LiveFavoritesInfo(favorites: favs, uniqueRegionalNames: regional.count, enabledPressEntries: pressableCount))
+            return .success(LiveFavoritesInfo(
+                favorites: favs,
+                regionalEntries: regionalEntries,
+                uniqueRegionalNames: regionalNames.count,
+                enabledPressEntries: favs.count
+            ))
         }
     }
 
     func previewFavorite(_ exactName: String) -> Result<String, AXControlError> {
+        previewServer(exactName, group: "Favorite servers")
+    }
+
+    func previewServer(_ exactName: String, group: String = "Favorite servers") -> Result<String, AXControlError> {
         let trimmed = exactName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failure(.targetNotFound(exactName)) }
+        axLock.lock()
+        defer { axLock.unlock() }
         switch locateTrayRootMenu() {
         case .failure(let err): return .failure(err)
         case .success(let (root, _)):
-            switch findFavoriteLeaf(in: root, requireConnected: true, targetName: trimmed) {
+            switch findLeaf(in: root, group: group, requireConnected: true, targetName: trimmed) {
             case .failure(let err): return .failure(err)
-            case .success: return .success("Favorite servers / \(trimmed)")
+            case .success: return .success("\(group) / \(trimmed)")
             }
         }
     }
 
     func pressFavorite(_ exactName: String, authorize: () -> Bool) -> Result<Void, AXControlError> {
+        pressServer(exactName, group: "Favorite servers", authorize: authorize)
+    }
+
+    func pressServer(_ exactName: String, group: String = "Favorite servers", authorize: () -> Bool) -> Result<Void, AXControlError> {
         let trimmed = exactName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failure(.targetNotFound(exactName)) }
-        switch locateTrayRootMenu() {
-        case .failure(let err): return .failure(err)
-        case .success(let (root, _)):
-            switch findFavoriteLeaf(in: root, requireConnected: true, targetName: trimmed) {
-            case .failure(let err): return .failure(err)
-            case .success(let target):
+        return locateTrayRootMenu().flatMap { root, _ in
+            findLeaf(in: root, group: group, requireConnected: true, targetName: trimmed).flatMap { target in
                 guard authorize() else { return .failure(.operationStopped) }
                 let rc = AXUIElementPerformAction(target, kAXPressAction as CFString)
                 guard rc == .success else { return .failure(.pressFailed(rc)) }

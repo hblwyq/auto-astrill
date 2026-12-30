@@ -13,6 +13,7 @@ final class CoreEngine {
     private var generation = 0
     private var automaticTask = false
     private let settle: () -> Void
+    private let nowProvider: () -> Date
 
     private let stateQueue = DispatchQueue(label: "org.autoastrill.menubar.state")
     private let workQueue = DispatchQueue(label: "org.autoastrill.menubar.work")
@@ -21,6 +22,7 @@ final class CoreEngine {
 
     private var state: PersistedState
     private var liveFavorites: [String] = []
+    private var liveRegionalEntries: [LiveServerEntry] = []
     private var liveRegionalCount: Int = 0
     private var lastRuntime: RuntimeInfo?
     private var lastRound: ProbeRoundInfo?
@@ -33,8 +35,10 @@ final class CoreEngine {
     private var onNotify: ((String, String, String) -> Void)?
 
     init(runtimeDir: URL? = nil, ax: AstrillAXController = AstrillAXController(), prober: RuntimeProber = RuntimeProber(),
-         settle: @escaping () -> Void = { Thread.sleep(forTimeInterval: 2.5) }) {
+         settle: @escaping () -> Void = { Thread.sleep(forTimeInterval: 2.5) },
+         nowProvider: @escaping () -> Date = Date.init) {
         self.settle = settle
+        self.nowProvider = nowProvider
         self.ax = ax
         self.prober = prober
         if let dir = runtimeDir {
@@ -193,6 +197,7 @@ final class CoreEngine {
         stateQueue.sync {
             let info = try? result.get()
             liveFavorites = info?.favorites ?? []
+            liveRegionalEntries = info?.regionalEntries ?? []
             liveRegionalCount = info?.uniqueRegionalNames ?? 0
             for (index, name) in liveFavorites.enumerated() {
                 state.nodes[name, default: NodeHealthRecord(name: name, favorite_order: index)].favorite_order = index
@@ -200,6 +205,44 @@ final class CoreEngine {
         }
         notifyUpdated()
         return result
+    }
+
+    private func groupForServerLocked(_ name: String) -> String {
+        if liveFavorites.contains(name) { return "Favorite servers" }
+        if let entry = liveRegionalEntries.first(where: { $0.name == name }) { return entry.group }
+        if let curated = state.curated_nodes.first(where: { $0.name == name }) { return curated.group }
+        return "Favorite servers"
+    }
+
+    /// Prioritized curated regional servers (top 16 Asia/Americas/Europe China-opt & Supercharged)
+    /// excluding any already in `exclude`.
+    private func prioritizedRegionalLocked(exclude: Set<String>, now: Double, includeQuarantined: Bool, limit: Int = 16) -> [(name: String, group: String, score: Int)] {
+        var scored: [(name: String, group: String, score: Int)] = []
+        var seen = Set<String>()
+        for entry in liveRegionalEntries where !exclude.contains(entry.name) && !seen.contains(entry.name) {
+            guard let score = AstrillAXController.regionalPriorityScore(group: entry.group, name: entry.name) else { continue }
+            if !includeQuarantined, let rec = state.nodes[entry.name], rec.blacklisted_until > now { continue }
+            seen.insert(entry.name)
+            scored.append((entry.name, entry.group, score))
+        }
+        scored.sort { a, b in
+            if a.score != b.score { return a.score < b.score }
+            return a.name < b.name
+        }
+        return Array(scored.prefix(max(0, limit)))
+    }
+
+    private func mergeCuratedNodesLocked(_ newlyVerified: [(name: String, group: String, rttMs: Double)], now: Double) {
+        guard !newlyVerified.isEmpty else { return }
+        var byName: [String: CuratedNodeRecord] = [:]
+        for item in state.curated_nodes { byName[item.name] = item }
+        for item in newlyVerified {
+            byName[item.name] = CuratedNodeRecord(name: item.name, group: item.group, rtt_ms: item.rttMs, verified_at: now)
+        }
+        state.curated_nodes = Array(byName.values.sorted { a, b in
+            if a.rtt_ms != b.rtt_ms { return a.rtt_ms < b.rtt_ms }
+            return a.verified_at > b.verified_at
+        }.prefix(20))
     }
 
     // MARK: - V2 Recovery-First Ranking
@@ -238,6 +281,7 @@ final class CoreEngine {
         let onlineSlice = Array(rec.recent_results.suffix(20))
         let onlineRate = onlineSlice.isEmpty ? 0.5 : Double(onlineSlice.filter { $0 }.count) / Double(onlineSlice.count)
         let qRem = max(0.0, rec.blacklisted_until - now)
+        let grp = groupForServerLocked(name)
 
         return FavoriteRankingRow(
             name: name,
@@ -250,7 +294,8 @@ final class CoreEngine {
             online_success_rate: (onlineRate * 1000.0).rounded() / 1000.0,
             ewma_rtt_ms: rec.ewma_rtt_ms,
             quarantined_remaining_sec: (qRem * 10.0).rounded() / 10.0,
-            favorite_order: rec.favorite_order
+            favorite_order: rec.favorite_order,
+            group: grp
         )
     }
 
@@ -268,17 +313,24 @@ final class CoreEngine {
         }
     }
 
+    private func rankedFavoritesLocked(includeQuarantined: Bool = false, exclude: Set<String> = [], now: Double) -> [FavoriteRankingRow] {
+        var names = liveFavorites
+        var seen = Set(names)
+        for c in state.curated_nodes where seen.insert(c.name).inserted {
+            names.append(c.name)
+        }
+        var rows: [FavoriteRankingRow] = []
+        for n in names where !exclude.contains(n) {
+            let row = rankingRowLocked(for: n, now: now)
+            if !includeQuarantined && row.quarantined_remaining_sec > 0 { continue }
+            rows.append(row)
+        }
+        return rows.sorted(by: Self.ranksBefore)
+    }
+
     func rankedFavorites(includeQuarantined: Bool = false, exclude: Set<String> = []) -> [FavoriteRankingRow] {
         return stateQueue.sync {
-            let now = Date().timeIntervalSince1970
-            let names = liveFavorites
-            var rows: [FavoriteRankingRow] = []
-            for n in names where !exclude.contains(n) {
-                let row = rankingRowLocked(for: n, now: now)
-                if !includeQuarantined && row.quarantined_remaining_sec > 0 { continue }
-                rows.append(row)
-            }
-            return rows.sorted(by: Self.ranksBefore)
+            rankedFavoritesLocked(includeQuarantined: includeQuarantined, exclude: exclude, now: nowProvider().timeIntervalSince1970)
         }
     }
 
@@ -309,7 +361,7 @@ final class CoreEngine {
         if round.all_targets_timed_out || stateQueue.sync(execute: { liveFavorites.isEmpty }) {
             refreshFavorites()
         }
-        let decision = stateQueue.sync { () -> (String, String, [String])? in
+        let decision = stateQueue.sync { () -> (String, String, [String], [String: String], Bool)? in
             guard epoch == generation else { return nil }
             if lastRuntime?.effective_proxy_port != rt.effective_proxy_port || rt.path_ambiguous || round.exit_changed_since_prev {
                 state.current_node = nil
@@ -321,37 +373,66 @@ final class CoreEngine {
             lastRuntime = rt
             lastRound = round
             if let fp = fp { lastExitFingerprint = fp }
-            let now = Date().timeIntervalSince1970
+            let nowDate = nowProvider()
+            let now = nowDate.timeIntervalSince1970
             let d = evaluateRoundLocked(round: round, now: now, autoOn: state.auto_enabled && !isPausedLocked(now: now))
             lastStatusLine = d.message
+            var groups: [String: String] = [:]
+            for name in d.candidates { groups[name] = groupForServerLocked(name) }
+            let triggerNightly = d.candidates.isEmpty && shouldRunNightlyLocked(nowDate: nowDate, runtime: rt, round: round)
+            if triggerNightly {
+                state.last_nightly_scan_day = Self.localDayKey(nowDate)
+            }
             guard saveStateLocked() else { return nil }
-            return (d.action, d.message, d.candidates)
+            return (d.action, d.message, d.candidates, groups, triggerNightly)
         }
         notifyUpdated()
-        guard let (action, message, candidates) = decision else { return }
+        guard let (action, message, candidates, groups, triggerNightly) = decision else { return }
         if action.hasPrefix("alert_") { appendEvent(type: action) }
-        guard !candidates.isEmpty, begin(message, automatic: true, expected: epoch) else { return }
-        defer { finish() }
-        let inc = stateQueue.sync { () -> IncidentState in
-            let now = Date().timeIntervalSince1970
-            if let existing = state.incident, existing.canAttempt(now: now) {
-                return existing
+        if !candidates.isEmpty {
+            guard begin(message, automatic: true, expected: epoch) else { return }
+            defer { finish() }
+            let inc = stateQueue.sync { () -> IncidentState in
+                let now = nowProvider().timeIntervalSince1970
+                if let existing = state.incident, existing.canAttempt(now: now) {
+                    return existing
+                }
+                let fresh = IncidentState(
+                    incident_id: UUID().uuidString,
+                    started_at: now,
+                    attempts_used: 0,
+                    max_attempts: 4,
+                    budget_sec: 60.0,
+                    tried_nodes: [],
+                    last_error: ""
+                )
+                state.incident = fresh
+                return fresh
             }
-            let fresh = IncidentState(
-                incident_id: UUID().uuidString,
-                started_at: now,
-                attempts_used: 0,
-                max_attempts: 4,
-                budget_sec: 60.0,
-                tried_nodes: [],
-                last_error: ""
-            )
-            state.incident = fresh
-            return fresh
+            _ = executeAttemptSequence(candidates: candidates, incidentId: inc.incident_id,
+                budgetSec: inc.budgetRemaining(now: nowProvider().timeIntervalSince1970),
+                preExitFP: fp ?? prevFP, expectedPort: rt.effective_proxy_port,
+                automatic: true, candidateGroups: groups)
+            return
         }
-        _ = executeAttemptSequence(candidates: candidates, incidentId: inc.incident_id,
-            budgetSec: inc.budgetRemaining(now: Date().timeIntervalSince1970),
-            preExitFP: fp ?? prevFP, expectedPort: rt.effective_proxy_port, automatic: true)
+        if triggerNightly {
+            _ = runFullCuration(includeRegional: true, switchToBest: true, isScheduled: true, expectedEpoch: epoch)
+        }
+    }
+
+    private static func localDayKey(_ date: Date) -> String {
+        let cal = Calendar.current
+        let c = cal.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    private func shouldRunNightlyLocked(nowDate: Date, runtime: RuntimeInfo, round: ProbeRoundInfo) -> Bool {
+        guard state.nightly_scan_enabled else { return false }
+        guard runtime.mode == "openweb", !runtime.path_ambiguous, round.local_control == "ok" else { return false }
+        let hour = Calendar.current.component(.hour, from: nowDate)
+        // Strictly match the configured hour (e.g. 03:00-03:59): NEVER catch up during daytime wake-up!
+        guard hour == state.nightly_scan_hour else { return false }
+        return Self.localDayKey(nowDate) != state.last_nightly_scan_day
     }
 
     private func evaluateRoundLocked(
@@ -394,6 +475,7 @@ final class CoreEngine {
         if round.all_targets_ok {
             state.consecutive_round_failures = 0
             state.consecutive_degraded_rounds = 0
+            state.fallback_stage = 0
             if state.incident != nil { state.last_switch_at = now }
             state.incident = nil
             state.wave_cooldown_until = 0
@@ -487,21 +569,52 @@ final class CoreEngine {
         var excl = Set<String>()
         if let cur = state.current_node { excl.insert(cur) }
         if let inc = state.incident { excl.formUnion(inc.tried_nodes) }
-        let names = liveFavorites
-        guard !names.isEmpty else {
+        guard !liveFavorites.isEmpty || !liveRegionalEntries.isEmpty else {
             return ("missing_favorites", "未读取到收藏节点（请检查辅助功能权限）", false, [])
         }
-        let ranked = names.filter { !excl.contains($0) }.map { rankingRowLocked(for: $0, now: now) }
-            .filter { $0.quarantined_remaining_sec == 0 }
-            .sorted(by: Self.ranksBefore)
-        guard let best = ranked.first else {
-            return ("exhausted", "所有收藏节点均在隔离中，可点击「清除隔离状态」或稍后自动重试", false, [])
-        }
+
         let maxWave = state.incident?.max_attempts ?? 4
         let usedWave = state.incident?.attempts_used ?? 0
         let remAttempts = max(1, maxWave - usedWave)
-        let picks = Array(ranked.prefix(remAttempts).map(\.name))
-        return ("switch", "\(reason)，自动切换至 \(best.name)（本波最多 \(picks.count) 个）", true, picks)
+
+        // Stage 0: Un-quarantined favorites + curated verified nodes
+        var favNames = liveFavorites
+        var seenFav = Set(favNames)
+        for c in state.curated_nodes where seenFav.insert(c.name).inserted {
+            favNames.append(c.name)
+        }
+        let rankedFavs = favNames.filter { !excl.contains($0) }.map { rankingRowLocked(for: $0, now: now) }
+            .filter { $0.quarantined_remaining_sec == 0 }
+            .sorted(by: Self.ranksBefore)
+
+        if let best = rankedFavs.first {
+            state.fallback_stage = 0
+            let picks = Array(rankedFavs.prefix(remAttempts).map(\.name))
+            return ("switch", "\(reason)，自动切换至 \(best.name)（本波最多 \(picks.count) 个）", true, picks)
+        }
+
+        // Stage 1: All favorites quarantined -> try curated regional priority fallback pool (up to 16 top Asia/Americas/Europe)
+        let favSet = Set(favNames).union(excl)
+        let regionalPool = prioritizedRegionalLocked(exclude: favSet, now: now, includeQuarantined: false, limit: 16)
+        if let bestReg = regionalPool.first {
+            state.fallback_stage = 1
+            let picks = Array(regionalPool.prefix(remAttempts).map(\.name))
+            return ("switch_regional", "\(reason)，收藏均已不可用，自动兜底尝试精选地区节点 \(bestReg.name)（本波最多 \(picks.count) 个）", true, picks)
+        }
+
+        // Stage 2: Both favorites AND curated regional pool are all quarantined -> auto-reset quarantine & restart from favorites!
+        let allFavReset = favNames.filter { !excl.contains($0) }.map { rankingRowLocked(for: $0, now: now) }
+            .sorted(by: Self.ranksBefore)
+        guard let firstReset = allFavReset.first else {
+            return ("exhausted", "当前无其他可尝试候选节点，等待下轮重检", false, [])
+        }
+        for k in state.nodes.keys {
+            state.nodes[k]?.blacklisted_until = 0.0
+            state.nodes[k]?.consecutive_confirmed_switch_failures = 0
+        }
+        state.fallback_stage = 0
+        let picks = Array(allFavReset.prefix(remAttempts).map(\.name))
+        return ("switch_reset", "\(reason)，收藏与精选地区池已全轮完，已自动解除隔离并从头轮换：\(firstReset.name)", true, picks)
     }
 
     private func scheduleFastRecheck(delay: Double = 5.0, degraded: Bool = false, severeSlow: Bool = false) {
@@ -524,7 +637,8 @@ final class CoreEngine {
     private func executeAttemptSequence(
         candidates: [String], incidentId: String, budgetSec: Double,
         preExitFP: String?, expectedPort: Int?, automatic: Bool = false,
-        creditStats: Bool = true, progressPrefix: String? = nil, progressOverride: String? = nil
+        creditStats: Bool = true, progressPrefix: String? = nil, progressOverride: String? = nil,
+        candidateGroups: [String: String] = [:], treatFirstHealthyAsVerified: Bool = false
     ) -> SwitchAPIResult {
         let deadline = prober.monotonicNow() + budgetSec
         var baseline = preExitFP
@@ -566,10 +680,11 @@ final class CoreEngine {
             }
             let start = prober.monotonicNow()
             guard start < deadline else { return result("budget_exhausted", "恢复时间预算已耗尽（已试 \(attempts.count) 个）") }
-            let click = ax.pressFavorite(target) {
+            let group = candidateGroups[target] ?? stateQueue.sync { groupForServerLocked(target) }
+            let authorizeBlock: () -> Bool = {
                 guard aligned(self.prober.detectRuntime()) else { return false }
                 return self.stateQueue.sync {
-                    let now = Date().timeIntervalSince1970
+                    let now = self.nowProvider().timeIntervalSince1970
                     guard !self.cancelRequested, self.prober.monotonicNow() < deadline else { return false }
                     if automatic {
                         guard self.state.auto_enabled, !self.isPausedLocked(now: now),
@@ -587,6 +702,9 @@ final class CoreEngine {
                     return self.saveStateLocked()
                 }
             }
+            let click = group == "Favorite servers"
+                ? ax.pressFavorite(target, authorize: authorizeBlock)
+                : ax.pressServer(target, group: group, authorize: authorizeBlock)
             if case .failure(let error) = click {
                 attempts.append(AttemptSummary(to_node: target, control_succeeded: false, dual_verify_ok: false,
                     exit_changed: nil, recovery_ms: nil, detail: error.localizedDescription))
@@ -616,7 +734,7 @@ final class CoreEngine {
 
             let elapsed = (prober.monotonicNow() - start) * 1000
             let changed = baseline.flatMap { old in fp.map { $0 != old } }
-            let now = Date().timeIntervalSince1970
+            let now = nowProvider().timeIntervalSince1970
             func record(_ message: String) {
                 attempts.append(AttemptSummary(to_node: target, control_succeeded: true,
                     dual_verify_ok: round.all_targets_ok, exit_changed: changed, recovery_ms: elapsed, detail: message))
@@ -647,11 +765,12 @@ final class CoreEngine {
             }
 
             let healthy = round.all_targets_ok
-            let confirmed = changed == true
+            let confirmed = (changed == true) || (treatFirstHealthyAsVerified && baseline == nil && fp != nil)
             let saved = stateQueue.sync { () -> Bool in
                 if healthy {
                     state.incident = nil
                     state.wave_cooldown_until = 0
+                    state.fallback_stage = 0
                     state.last_switch_at = now
                     state.consecutive_round_failures = 0
                     state.consecutive_degraded_rounds = 0
@@ -665,6 +784,9 @@ final class CoreEngine {
                     if let rtt = round.primaryRttMs {
                         rec.last_rtt_ms = rtt
                         rec.ewma_rtt_ms = rec.ewma_rtt_ms == nil ? rtt : (0.35 * rtt + 0.65 * rec.ewma_rtt_ms!)
+                        if confirmed && group != "Favorite servers" {
+                            mergeCuratedNodesLocked([(target, group, rtt)], now: now)
+                        }
                     }
                     if confirmed && creditStats {
                         rec.recovery_samples.removeAll { $0.incident_id == incidentId }
@@ -716,7 +838,7 @@ final class CoreEngine {
 
     func statusSnapshot() -> StatusSnapshot {
         return stateQueue.sync {
-            let now = Date().timeIntervalSince1970
+            let now = nowProvider().timeIntervalSince1970
             let pausedRem = max(0.0, state.paused_until - now)
             let qCount = state.nodes.values.filter { $0.blacklisted_until > now }.count
             return StatusSnapshot(
@@ -735,7 +857,12 @@ final class CoreEngine {
                 consecutive_round_failures: state.consecutive_round_failures,
                 busy_task: busyTaskName,
                 last_status_line: lastStatusLine,
-                login_item_enabled: Self.isLoginItemEnabled()
+                login_item_enabled: Self.isLoginItemEnabled(),
+                nightly_scan_enabled: state.nightly_scan_enabled,
+                nightly_scan_hour: state.nightly_scan_hour,
+                last_nightly_summary: state.last_nightly_summary,
+                curated_count: state.curated_nodes.count,
+                fallback_stage: state.fallback_stage
             )
         }
     }
@@ -796,17 +923,36 @@ final class CoreEngine {
         }
         var excl = Set([lastKnownFavorite()].compactMap { $0 })
         if force, let cur = stateQueue.sync(execute: { state.current_node }) { excl.insert(cur) }
-        let picks = rankedFavorites(exclude: excl).prefix(max(0, maxAttempts)).map(\.name)
+        let (picks, groups) = stateQueue.sync { () -> ([String], [String: String]) in
+            var names = liveFavorites
+            var seen = Set(names)
+            for c in state.curated_nodes where seen.insert(c.name).inserted {
+                names.append(c.name)
+            }
+            let now = nowProvider().timeIntervalSince1970
+            let ranked = names.filter { !excl.contains($0) }.map { rankingRowLocked(for: $0, now: now) }
+                .filter { $0.quarantined_remaining_sec == 0 }
+                .sorted(by: Self.ranksBefore)
+            let chosen = Array(ranked.prefix(max(0, maxAttempts)).map(\.name))
+            var gMap: [String: String] = [:]
+            for n in chosen { gMap[n] = groupForServerLocked(n) }
+            return (chosen, gMap)
+        }
         guard !picks.isEmpty else {
-            return SwitchAPIResult(ok: false, action: "candidates_exhausted", message: "无未隔离的可用收藏，可先运行 `auto clear-quarantine`", attempts: [])
+            return SwitchAPIResult(ok: false, action: "candidates_exhausted", message: "无未隔离的可用收藏，可先运行 `auto clear-quarantine` 或 `discover`", attempts: [])
         }
         if dryRun {
-            let ok = picks.allSatisfy { (try? ax.previewFavorite($0).get()) != nil }
+            let ok = picks.allSatisfy { name in
+                let grp = groups[name] ?? "Favorite servers"
+                return grp == "Favorite servers"
+                    ? ((try? ax.previewFavorite(name).get()) != nil)
+                    : ((try? ax.previewServer(name, group: grp).get()) != nil)
+            }
             return SwitchAPIResult(ok: ok, action: "dry_run_switch", message: ok ? "将依次尝试（\(picks.count) 个）：\(picks.joined(separator: " → "))" : "预检失败", attempts: [])
         }
         let res = executeAttemptSequence(candidates: picks, incidentId: UUID().uuidString,
             budgetSec: budgetSec - (prober.monotonicNow() - start), preExitFP: fp ?? prev,
-            expectedPort: rt.effective_proxy_port, progressPrefix: "一键恢复")
+            expectedPort: rt.effective_proxy_port, progressPrefix: "一键恢复", candidateGroups: groups)
         notifyUser(title: "AutoAstrill 一键恢复", subtitle: res.ok ? "网络已恢复" : "未能恢复", body: res.message)
         return res
     }
@@ -814,16 +960,19 @@ final class CoreEngine {
     func switchSingle(target: String, dryRun: Bool = false) -> SwitchAPIResult {
         guard begin("切换收藏节点") else { return busy }
         defer { finish() }
-        switch ax.previewFavorite(target) {
+        let grp = stateQueue.sync { groupForServerLocked(target) }
+        let preview = grp == "Favorite servers" ? ax.previewFavorite(target) : ax.previewServer(target, group: grp)
+        switch preview {
         case .failure(let error):
             return SwitchAPIResult(ok: false, action: "switch_control_error", message: error.localizedDescription, attempts: [])
         case .success(let path):
             if dryRun { return SwitchAPIResult(ok: true, action: "dry_run_switch", message: path, attempts: []) }
         }
         let rt = prober.detectRuntime()
-        let (_, fp) = prober.runProbeRound(runtime: rt, preExitFingerprint: nil, timeoutOverride: 2.5, checkTrace: true)
+        let (_, fp) = prober.runProbeRound(runtime: rt, preExitFingerprint: nil, timeoutOverride: 3.5, checkTrace: true)
         let res = executeAttemptSequence(candidates: [target], incidentId: UUID().uuidString,
-            budgetSec: 20, preExitFP: fp, expectedPort: rt.effective_proxy_port, progressOverride: "切换：\(target)")
+            budgetSec: 20, preExitFP: fp, expectedPort: rt.effective_proxy_port,
+            progressOverride: "切换：\(target)", candidateGroups: [target: grp])
         notifyUser(title: "AutoAstrill", subtitle: res.ok ? "切换成功" : "切换未通过", body: res.message)
         return res
     }
@@ -883,6 +1032,297 @@ final class CoreEngine {
             returned_to: returnTo, returned_ok: returned)
     }
 
+    /// Manual or automatic discovery across favorites + curated regional servers (Asia/Americas/Europe priority).
+    /// Selects the fastest verified working node and adds working regional nodes to AutoAstrill's curated pool.
+    func discoverWorkingNodes(limit: Int = 16, regionalOnly: Bool = false, dryRun: Bool = false) -> DiscoverAPIResult {
+        func failed(_ message: String, testedCount: Int = 0, working: [ScanItem] = []) -> DiscoverAPIResult {
+            DiscoverAPIResult(ok: false, message: message, tested_count: testedCount, working: working,
+                selected_node: nil, selected_rtt_ms: nil, outside_favorites: [])
+        }
+        guard begin("寻找可用节点") else { return failed(busy.message) }
+        defer { finish() }
+        updateBusyLabel("正在读取收藏与地区服务器...")
+        if case .failure(let error) = refreshFavorites() { return failed(error.localizedDescription) }
+
+        let candidates: [(name: String, group: String)] = stateQueue.sync {
+            let now = nowProvider().timeIntervalSince1970
+            var list: [(String, String)] = []
+            var seen = Set<String>()
+            if !regionalOnly {
+                let favRanked = rankedFavoritesLocked(includeQuarantined: false, exclude: [], now: now)
+                let favLimit = limit >= 2 ? min(limit / 2, max(1, limit - 1)) : 1
+                for row in favRanked.prefix(favLimit) where seen.insert(row.name).inserted {
+                    list.append((row.name, groupForServerLocked(row.name)))
+                }
+            }
+            let reg = prioritizedRegionalLocked(exclude: seen, now: now, includeQuarantined: false, limit: max(0, limit - list.count))
+            for item in reg where seen.insert(item.name).inserted {
+                list.append((item.name, item.group))
+            }
+            // If regionalOnly didn't fill the limit yet, include remaining regional entries in priority order
+            if list.count < limit {
+                for entry in liveRegionalEntries where seen.insert(entry.name).inserted {
+                    list.append((entry.name, entry.group))
+                    if list.count >= limit { break }
+                }
+            }
+            return Array(list.prefix(max(1, limit)))
+        }
+
+        guard !candidates.isEmpty else { return failed("未读取到可尝试的服务器（请检查辅助功能权限）") }
+
+        if dryRun {
+            let ok = candidates.allSatisfy { item in
+                item.group == "Favorite servers"
+                    ? ((try? ax.previewFavorite(item.name).get()) != nil)
+                    : ((try? ax.previewServer(item.name, group: item.group).get()) != nil)
+            }
+            let previewNames = candidates.prefix(8).map(\.name).joined(separator: " → ")
+            return DiscoverAPIResult(ok: ok, message: ok ? "预检通过（共 \(candidates.count) 个候选）：\(previewNames)" : "部分候选路径预检失败",
+                tested_count: 0, working: [], selected_node: nil, selected_rtt_ms: nil, outside_favorites: [])
+        }
+
+        let rt = prober.detectRuntime()
+        let (initial, initialFP) = prober.runProbeRound(runtime: rt, preExitFingerprint: nil, timeoutOverride: 5.0, checkTrace: true)
+        guard rt.mode == "openweb", !rt.path_ambiguous, initial.local_control == "ok" else {
+            return failed("请先检查代理路径和本地对照网络")
+        }
+
+        var fp = initialFP
+        let id = UUID().uuidString
+        var working: [ScanItem] = []
+        var newlyVerified: [(String, String, Double)] = []
+        var lastTestedName: String? = nil
+        var lastTestedOK = false
+        var testedCount = 0
+
+        for (idx, item) in candidates.enumerated() {
+            if cancelled { break }
+            testedCount += 1
+            let res = executeAttemptSequence(candidates: [item.name], incidentId: id, budgetSec: 18,
+                preExitFP: fp, expectedPort: rt.effective_proxy_port,
+                progressOverride: "寻优 \(idx + 1)/\(candidates.count)：\(item.name)",
+                candidateGroups: [item.name: item.group], treatFirstHealthyAsVerified: true)
+            let rtt = stateQueue.sync { lastRound?.primaryRttMs }
+            let confirmed = res.action == "switch_verified"
+            lastTestedName = item.name
+            lastTestedOK = confirmed
+            if confirmed {
+                let ms = rtt ?? res.attempts?.last?.recovery_ms ?? 9999
+                working.append(ScanItem(name: item.name, ok: true, rtt_ms: rtt,
+                    recovery_ms: res.attempts?.last?.recovery_ms, detail: res.message, group: item.group))
+                newlyVerified.append((item.name, item.group, ms))
+            }
+            if cancelled || ["switch_user_aborted", "switch_control_error", "pause_local_offline", "storage_error"].contains(res.action) {
+                return failed(res.message, testedCount: testedCount, working: working)
+            }
+            fp = stateQueue.sync { lastExitFingerprint }
+        }
+
+        working.sort { ($0.rtt_ms ?? 99999) < ($1.rtt_ms ?? 99999) }
+        let favSet = stateQueue.sync { Set(liveFavorites) }
+        let outsideFavs = working.filter { !favSet.contains($0.name) }.map(\.name)
+
+        if !newlyVerified.isEmpty {
+            stateQueue.sync {
+                mergeCuratedNodesLocked(newlyVerified, now: nowProvider().timeIntervalSince1970)
+                saveStateLocked()
+            }
+        }
+
+        var selectedNode: String? = working.first?.name
+        var selectedRtt: Double? = working.first?.rtt_ms
+        if let best = working.first, !cancelled {
+            if !(lastTestedName == best.name && lastTestedOK) {
+                updateBusyLabel("切到最快节点：\(best.name)")
+                let bestGrp = best.group ?? "Favorite servers"
+                let sw = executeAttemptSequence(candidates: [best.name], incidentId: id, budgetSec: 18,
+                    preExitFP: fp, expectedPort: rt.effective_proxy_port, creditStats: false,
+                    progressOverride: "切到最快：\(best.name)", candidateGroups: [best.name: bestGrp])
+                if sw.ok {
+                    selectedNode = best.name
+                    selectedRtt = best.rtt_ms
+                }
+            }
+        } else {
+            selectedNode = nil
+        }
+
+        let summary: String
+        if let best = working.first {
+            let extraHint = outsideFavs.isEmpty ? "" : "（含地区优选：\(outsideFavs.prefix(3).joined(separator: "、"))）"
+            summary = "测试 \(testedCount) 个，找到 \(working.count) 个可用节点，已切至最快 \(best.name)（\(Int(best.rtt_ms ?? 0))ms）\(extraHint)"
+        } else {
+            summary = "测试 \(testedCount) 个节点，暂未找到可用节点"
+        }
+        stateQueue.sync {
+            lastStatusLine = summary
+            if !working.isEmpty {
+                state.wave_cooldown_until = 0
+                state.fallback_stage = 0
+                saveStateLocked()
+            }
+        }
+        notifyUser(title: "AutoAstrill 寻优完成", subtitle: working.isEmpty ? "未找到可用节点" : "最快：\(selectedNode ?? "")", body: summary)
+        return DiscoverAPIResult(ok: !working.isEmpty, message: summary, tested_count: testedCount,
+            working: working, selected_node: selectedNode, selected_rtt_ms: selectedRtt, outside_favorites: outsideFavs)
+    }
+
+    /// Full re-evaluation of ALL favorites + top curated regional servers (used by nightly schedule & manual curate).
+    /// Re-ranks working servers by fastest RTT, updates curated pool, and switches onto the #1 fastest verified server.
+    func runFullCuration(includeRegional: Bool = true, switchToBest: Bool = true, maxRegionalExtra: Int = 12,
+                         isScheduled: Bool = false, expectedEpoch: Int? = nil) -> CurateAPIResult {
+        func failed(_ message: String, testedCount: Int = 0) -> CurateAPIResult {
+            CurateAPIResult(ok: false, message: message, tested_count: testedCount, working_count: 0,
+                top_nodes: [], selected_node: nil, outside_favorites: [])
+        }
+        let label = isScheduled ? "凌晨全量整理收藏" : "全量整理并选优"
+        guard begin(label, automatic: isScheduled, expected: expectedEpoch) else { return failed(busy.message) }
+        defer { finish() }
+        updateBusyLabel("正在准备全量整理...")
+
+        if case .failure(let error) = refreshFavorites() { return failed(error.localizedDescription) }
+        let rt = prober.detectRuntime()
+        let (initial, initialFP) = prober.runProbeRound(runtime: rt, preExitFingerprint: nil, timeoutOverride: 5.0, checkTrace: true)
+        guard rt.mode == "openweb", !rt.path_ambiguous, initial.local_control == "ok" else {
+            return failed("当前代理路径或本地网络不可用，已取消全量整理")
+        }
+
+        let targets: [(name: String, group: String)] = stateQueue.sync {
+            var list: [(String, String)] = []
+            var seen = Set<String>()
+            for fav in liveFavorites where seen.insert(fav).inserted {
+                list.append((fav, "Favorite servers"))
+            }
+            if includeRegional {
+                let now = nowProvider().timeIntervalSince1970
+                let extra = prioritizedRegionalLocked(exclude: seen, now: now, includeQuarantined: true, limit: maxRegionalExtra)
+                for item in extra where seen.insert(item.name).inserted {
+                    list.append((item.name, item.group))
+                }
+            }
+            return list
+        }
+        guard !targets.isEmpty else { return failed("未读取到可整理的节点") }
+
+        var fp = initialFP
+        let id = "curate-\(Int(nowProvider().timeIntervalSince1970))"
+        var verified: [(name: String, group: String, rttMs: Double, recMs: Double)] = []
+        var testedCount = 0
+
+        for (idx, item) in targets.enumerated() {
+            if cancelled { break }
+            let prefix = isScheduled ? "凌晨整理" : "全量整理"
+            let res = executeAttemptSequence(candidates: [item.name], incidentId: "\(id)-\(idx)", budgetSec: 18,
+                preExitFP: fp, expectedPort: rt.effective_proxy_port,
+                progressOverride: "\(prefix) \(idx + 1)/\(targets.count)：\(item.name)",
+                candidateGroups: [item.name: item.group], treatFirstHealthyAsVerified: true)
+            testedCount += 1
+            let rtt = stateQueue.sync { lastRound?.primaryRttMs }
+            if res.action == "switch_verified" {
+                let ms = rtt ?? res.attempts?.last?.recovery_ms ?? 9999
+                let recMs = res.attempts?.last?.recovery_ms ?? ms
+                verified.append((item.name, item.group, ms, recMs))
+            }
+            if cancelled || ["switch_user_aborted", "switch_control_error", "pause_local_offline", "storage_error"].contains(res.action) {
+                return failed(res.message, testedCount: testedCount)
+            }
+            fp = stateQueue.sync { lastExitFingerprint }
+        }
+
+        verified.sort { a, b in
+            if a.rttMs != b.rttMs { return a.rttMs < b.rttMs }
+            return a.recMs < b.recMs
+        }
+
+        let nowDate = nowProvider()
+        let now = nowDate.timeIntervalSince1970
+        let topRecords: [CuratedNodeRecord] = verified.prefix(20).map {
+            CuratedNodeRecord(name: $0.name, group: $0.group, rtt_ms: $0.rttMs, verified_at: now)
+        }
+        let favSet = stateQueue.sync { Set(liveFavorites) }
+        let outsideFavs = verified.filter { !favSet.contains($0.name) }.map(\.name)
+
+        var selectedNode: String? = verified.first?.name
+        if switchToBest, let best = verified.first, !cancelled {
+            let alreadyOnBest = stateQueue.sync { state.current_node == best.name } && verified.count == 1
+            if !alreadyOnBest {
+                updateBusyLabel("锁定最快节点：\(best.name)")
+                let sw = executeAttemptSequence(candidates: [best.name], incidentId: "\(id)-best", budgetSec: 18,
+                    preExitFP: fp, expectedPort: rt.effective_proxy_port, creditStats: false,
+                    progressOverride: "锁定最优：\(best.name)", candidateGroups: [best.name: best.group])
+                if !sw.ok { selectedNode = nil }
+            }
+        } else {
+            selectedNode = nil
+        }
+
+        let top3Text = verified.prefix(3).map { "\($0.name)(\(Int($0.rttMs))ms)" }.joined(separator: "、")
+        let timeTag = Self.localDayKey(nowDate).suffix(5)
+        let summary: String
+        if !verified.isEmpty {
+            summary = "\(timeTag) 整理 \(testedCount) 个，可用 \(verified.count) 个；最优：\(top3Text)"
+        } else {
+            summary = "\(timeTag) 整理 \(testedCount) 个，暂未发现可用节点"
+        }
+
+        stateQueue.sync {
+            state.curated_nodes = topRecords
+            state.wave_cooldown_until = 0
+            state.fallback_stage = 0
+            state.last_nightly_summary = summary
+            lastStatusLine = summary
+            saveStateLocked()
+        }
+        notifyUser(title: isScheduled ? "AutoAstrill 凌晨整理完成" : "AutoAstrill 全量整理完成",
+            subtitle: "可用 \(verified.count)/\(testedCount)",
+            body: summary)
+        return CurateAPIResult(ok: !verified.isEmpty, message: summary, tested_count: testedCount,
+            working_count: verified.count, top_nodes: topRecords, selected_node: selectedNode,
+            outside_favorites: Array(outsideFavs.prefix(5)))
+    }
+
+    func handleScheduleControl(subcommand: String, hour: Int? = nil) -> (Bool, String, ScheduleStatus) {
+        defer { notifyUpdated() }
+        return stateQueue.sync {
+            if let h = hour {
+                guard (0...23).contains(h) else {
+                    return (false, "小时必须在 0 到 23 之间", makeScheduleStatusLocked())
+                }
+                state.nightly_scan_hour = h
+            }
+            switch subcommand {
+            case "on":
+                state.nightly_scan_enabled = true
+                guard saveStateLocked() else { return (false, lastStatusLine, makeScheduleStatusLocked()) }
+                let hh = String(format: "%02d:00", state.nightly_scan_hour)
+                return (true, "已开启每日 \(hh) 自动全量整理（仅 Mac 清醒且联网正常时运行，白天不补跑）", makeScheduleStatusLocked())
+            case "off":
+                state.nightly_scan_enabled = false
+                guard saveStateLocked() else { return (false, lastStatusLine, makeScheduleStatusLocked()) }
+                return (true, "已关闭每日凌晨自动全量整理（仍可手动点击「全量整理并选优」）", makeScheduleStatusLocked())
+            case "status":
+                guard saveStateLocked() else { return (false, lastStatusLine, makeScheduleStatusLocked()) }
+                let hh = String(format: "%02d:00", state.nightly_scan_hour)
+                let status = state.nightly_scan_enabled ? "已开启（每日 \(hh)）" : "已关闭"
+                return (true, "定时全量整理：\(status)", makeScheduleStatusLocked())
+            default:
+                return (false, "未知定时控制指令：\(subcommand)", makeScheduleStatusLocked())
+            }
+        }
+    }
+
+    private func makeScheduleStatusLocked() -> ScheduleStatus {
+        ScheduleStatus(
+            enabled: state.nightly_scan_enabled,
+            hour: state.nightly_scan_hour,
+            last_run_day: state.last_nightly_scan_day,
+            last_summary: state.last_nightly_summary,
+            curated_count: state.curated_nodes.count,
+            curated_nodes: state.curated_nodes
+        )
+    }
+
     func handleAutoControl(subcommand: String, minutes: Double = 30.0) -> (Bool, String) {
         defer { notifyUpdated() }
         return stateQueue.sync {
@@ -920,6 +1360,7 @@ final class CoreEngine {
                 }
                 state.incident = nil
                 state.wave_cooldown_until = 0.0
+                state.fallback_stage = 0
                 state.consecutive_round_failures = 0
                 state.consecutive_degraded_rounds = 0
                 state.consecutive_severe_slow_rounds = 0

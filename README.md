@@ -80,6 +80,8 @@ TARGET='替换为完整收藏名'
 | `./bin/auto-astrill recover` | 复查当前连接，故障时默认最多尝试 5 个候选 |
 | `./bin/auto-astrill recover --max-attempts 2 --budget 40` | 限制尝试次数和发起新点击的秒数 |
 | `./bin/auto-astrill scan --limit 3 --return-to "$TARGET"` | 测试排名靠前的 3 个候选，完成后尝试切回指定收藏。省略 `--return-to` 则不回切 |
+| `./bin/auto-astrill discover --limit 16` | 主动在收藏和精选地区优先池里寻找可用节点，切到最快节点并记入精选池 |
+| `./bin/auto-astrill curate` | 空闲时全量整理所有收藏 + 精选地区池（约 5～8 分钟），重选最优池并锁定最快节点 |
 | `./bin/auto-astrill cancel` | 从另一个终端请求停止，取消后不会继续回切。仅按 Ctrl+C 会停止客户端等待 |
 
 ### 管理后台服务
@@ -89,6 +91,7 @@ TARGET='替换为完整收藏名'
 | `auto on` / `auto off` | 开启或关闭自动恢复，设置跨重启保存 |
 | `auto pause 30` / `auto resume` | 暂停 30 分钟或解除暂停。解除暂停不会打开已关闭的自动恢复 |
 | `auto clear-quarantine` | 清除隔离和连续切入失败计数，保留历史样本 |
+| `schedule on [--hour 3]` / `schedule off` / `schedule status` | 开启、关闭或查看每日凌晨定时全量整理（默认关闭，白天唤醒绝不补跑） |
 | `stop` | 退出菜单栏服务，停止巡检，不关闭 Astrill |
 
 例如 `./bin/auto-astrill auto pause 30`。更多参数用 `./bin/auto-astrill --help` 和对应子命令的 `--help` 查看。支持 `--json` 的命令会将进度输出到标准错误。`--dry-run` 只约束本次请求，已有的后台自动恢复仍会按其设置运行。

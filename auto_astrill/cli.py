@@ -101,7 +101,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 for t in r.get("targets", [])
             )
             print(f"最近探活    : {targets_s}  对照: {r.get('local_control')}")
-        print(f"收藏数量    : {st.get('favorites_count', 0)}  隔离中: {st.get('quarantined_count', 0)}")
+        print(f"收藏数量    : {st.get('favorites_count', 0)}  精选池: {st.get('curated_count', 0)}  隔离中: {st.get('quarantined_count', 0)}")
+        if st.get("nightly_scan_enabled") is not None:
+            hh = int(st.get("nightly_scan_hour", 3))
+            print(f"凌晨整理    : {'ON (每日 ' + f'{hh:02d}:00)' if st.get('nightly_scan_enabled') else 'OFF'}")
+        if st.get("last_nightly_summary"):
+            print(f"上次整理    : {st['last_nightly_summary']}")
         print(f"当前执行    : {st.get('busy_task') or '空闲'}")
         return 0
 
@@ -238,6 +243,81 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             print(f"  {idx:2d}. [{mark:4s}] {item['name']:32s} rtt={rtt:>6s}  {item.get('detail','')}")
         if data.get("returned_to"):
             print(f"回切 {data['returned_to']}: {'OK' if data.get('returned_ok') else 'FAIL'}")
+    return 0 if resp.get("ok") else 1
+
+
+def _cmd_discover(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    sock = cfg.storage.resolve_paths()[3]
+    if not is_service_running(sock):
+        _require_service(sock)
+        return 1
+    print(f"正在重新寻找可用节点（最多 {args.limit} 个，含精选地区服务器）...", file=sys.stderr, flush=True)
+    resp = call_service(
+        "discover",
+        {"limit": args.limit, "regional_only": args.regional_only, "dry_run": args.dry_run},
+        socket_path=sock,
+        timeout_sec=max(90.0, args.limit * 20.0 + 30.0),
+    )
+    if args.json:
+        print(json.dumps(resp, indent=2, ensure_ascii=False))
+    else:
+        data = resp.get("data") or resp
+        print(f"[{'OK' if resp.get('ok') else 'FAIL'}] {data.get('message')}")
+        for idx, item in enumerate(data.get("working") or [], 1):
+            rtt = f"{item['rtt_ms']:.0f}ms" if item.get("rtt_ms") is not None else "-"
+            grp = item.get("group") or "Favorite servers"
+            print(f"  {idx:2d}. [{grp}] {item['name']:32s} rtt={rtt:>6s}")
+        if data.get("outside_favorites"):
+            print("以下发现的地区节点尚未加入 Astrill 收藏，如需长期置顶可在 Astrill 中手动点星：")
+            print("  " + ", ".join(data["outside_favorites"][:8]))
+    return 0 if resp.get("ok") else 1
+
+
+def _cmd_curate(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    sock = cfg.storage.resolve_paths()[3]
+    if not is_service_running(sock):
+        _require_service(sock)
+        return 1
+    print("正在执行全量整理并重选最优节点（全部收藏 + 精选地区池，约 5~8 分钟，可运行 `cancel` 停止）...", file=sys.stderr, flush=True)
+    resp = call_service(
+        "curate",
+        {"include_regional": not args.favorites_only, "switch_to_best": not args.no_switch},
+        socket_path=sock,
+        timeout_sec=900.0,
+    )
+    if args.json:
+        print(json.dumps(resp, indent=2, ensure_ascii=False))
+    else:
+        data = resp.get("data") or resp
+        print(f"[{'OK' if resp.get('ok') else 'FAIL'}] {data.get('message')}")
+        for idx, item in enumerate((data.get("top_nodes") or [])[:10], 1):
+            print(f"  {idx:2d}. [{item.get('group', '-')}] {item['name']:32s} {item['rtt_ms']:.0f}ms")
+        if data.get("outside_favorites"):
+            print("未在 Astrill 收藏中的精选地区节点：" + ", ".join(data["outside_favorites"]))
+    return 0 if resp.get("ok") else 1
+
+
+def _cmd_schedule(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    sock = cfg.storage.resolve_paths()[3]
+    if not is_service_running(sock):
+        _require_service(sock)
+        return 1
+    params: dict[str, Any] = {"subcommand": args.subcommand}
+    if args.hour is not None:
+        params["hour"] = args.hour
+    resp = call_service("schedule", params, socket_path=sock, timeout_sec=5.0)
+    if args.json:
+        print(json.dumps(resp, indent=2, ensure_ascii=False))
+        return 0 if resp.get("ok") else 1
+    print(resp.get("message") or resp)
+    data = resp.get("data") or {}
+    if data.get("last_summary"):
+        print(f"上次整理：{data['last_summary']}")
+    for idx, item in enumerate((data.get("curated_nodes") or [])[:8], 1):
+        print(f"  精选 {idx}: [{item.get('group', '-')}] {item['name']} ({item['rtt_ms']:.0f}ms)")
     return 0 if resp.get("ok") else 1
 
 
@@ -643,6 +723,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--json", action="store_true")
     p_scan.set_defaults(func=_cmd_scan)
 
+    p_disc = sub.add_parser("discover", help="主动重新寻找可用节点（收藏 + 精选地区优先池），自动切到最快节点")
+    p_disc.add_argument("--limit", type=int, default=16, help="最多搜寻节点数（默认 16）")
+    p_disc.add_argument("--regional-only", action="store_true", help="跳过收藏，直接从地区优先池搜寻")
+    p_disc.add_argument("--dry-run", action="store_true", help="仅预检路径，不点击")
+    p_disc.add_argument("--json", action="store_true")
+    p_disc.set_defaults(func=_cmd_discover)
+
+    p_cur = sub.add_parser("curate", help="全量整理并重选最优节点池（全部收藏 + 精选地区池，适合空闲时段手动运行）")
+    p_cur.add_argument("--favorites-only", action="store_true", help="只整理收藏夹，不额外探测地区节点")
+    p_cur.add_argument("--no-switch", action="store_true", help="整理完成后不强制切到最快节点")
+    p_cur.add_argument("--json", action="store_true")
+    p_cur.set_defaults(func=_cmd_curate)
+
+    p_sch = sub.add_parser("schedule", help="控制每日凌晨定时全量整理收藏与精选池（默认关闭，白天不补跑）")
+    p_sch.add_argument("subcommand", choices=["on", "off", "status"])
+    p_sch.add_argument("--hour", type=int, help="设置凌晨触发小时（0-23，默认 3 即 03:00）")
+    p_sch.add_argument("--json", action="store_true")
+    p_sch.set_defaults(func=_cmd_schedule)
+
     p_auto = sub.add_parser("auto", help="控制后台无人值守自动故障恢复开关与暂停")
     p_auto.add_argument("subcommand", choices=["on", "off", "pause", "resume", "clear-quarantine"])
     p_auto.add_argument("minutes", nargs="?", type=float, default=30.0, help="pause 暂停分钟数（默认 30）")
@@ -701,6 +800,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.func in (_cmd_scan, _cmd_history) and not 1 <= args.limit <= 1000:
             raise ValueError("--limit 必须在 1 到 1000 之间")
+        if args.func == _cmd_discover and not 1 <= args.limit <= 200:
+            raise ValueError("--limit 必须在 1 到 200 之间")
+        if args.func == _cmd_schedule and args.hour is not None and not 0 <= args.hour <= 23:
+            raise ValueError("--hour 必须在 0 到 23 之间")
         if args.func == _cmd_recover and not (1 <= args.max_attempts <= 1000 and 1 <= args.budget <= 86400):
             raise ValueError("恢复次数或时间预算无效")
         return int(args.func(args))

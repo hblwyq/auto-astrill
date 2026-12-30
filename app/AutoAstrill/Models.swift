@@ -52,6 +52,18 @@ struct NodeHealthRecord: Codable {
     }
 }
 
+struct LiveServerEntry: Codable, Equatable {
+    var name: String
+    var group: String
+}
+
+struct CuratedNodeRecord: Codable, Equatable {
+    var name: String
+    var group: String
+    var rtt_ms: Double
+    var verified_at: Double
+}
+
 struct PersistedState: Codable {
     var schema_version: Int = 2
     var current_node: String? = nil
@@ -60,10 +72,16 @@ struct PersistedState: Codable {
     var consecutive_round_failures: Int = 0
     var consecutive_degraded_rounds: Int = 0
     var consecutive_severe_slow_rounds: Int = 0
+    var fallback_stage: Int = 0
     var incident: IncidentState? = nil
     var nodes: [String: NodeHealthRecord] = [:]
+    var curated_nodes: [CuratedNodeRecord] = []
     var auto_enabled: Bool = false
     var paused_until: Double = 0.0
+    var nightly_scan_enabled: Bool = false
+    var nightly_scan_hour: Int = 3
+    var last_nightly_scan_day: String = ""
+    var last_nightly_summary: String = ""
     var watched_site_url: String = ""
 
     init() {}
@@ -77,10 +95,16 @@ struct PersistedState: Codable {
         consecutive_round_failures = (try? c.decodeIfPresent(Int.self, forKey: .consecutive_round_failures)) ?? 0
         consecutive_degraded_rounds = (try? c.decodeIfPresent(Int.self, forKey: .consecutive_degraded_rounds)) ?? 0
         consecutive_severe_slow_rounds = (try? c.decodeIfPresent(Int.self, forKey: .consecutive_severe_slow_rounds)) ?? 0
+        fallback_stage = (try? c.decodeIfPresent(Int.self, forKey: .fallback_stage)) ?? 0
         incident = try? c.decodeIfPresent(IncidentState.self, forKey: .incident)
         nodes = (try? c.decodeIfPresent([String: NodeHealthRecord].self, forKey: .nodes)) ?? [:]
+        curated_nodes = (try? c.decodeIfPresent([CuratedNodeRecord].self, forKey: .curated_nodes)) ?? []
         auto_enabled = (try? c.decodeIfPresent(Bool.self, forKey: .auto_enabled)) ?? false
         paused_until = (try? c.decodeIfPresent(Double.self, forKey: .paused_until)) ?? 0.0
+        nightly_scan_enabled = (try? c.decodeIfPresent(Bool.self, forKey: .nightly_scan_enabled)) ?? false
+        nightly_scan_hour = (try? c.decodeIfPresent(Int.self, forKey: .nightly_scan_hour)) ?? 3
+        last_nightly_scan_day = (try? c.decodeIfPresent(String.self, forKey: .last_nightly_scan_day)) ?? ""
+        last_nightly_summary = (try? c.decodeIfPresent(String.self, forKey: .last_nightly_summary)) ?? ""
         watched_site_url = (try? c.decodeIfPresent(String.self, forKey: .watched_site_url)) ?? ""
     }
 }
@@ -148,6 +172,7 @@ struct FavoriteRankingRow: Codable {
     var ewma_rtt_ms: Double?
     var quarantined_remaining_sec: Double
     var favorite_order: Int
+    var group: String? = nil
 }
 
 struct AttemptSummary: Codable {
@@ -172,6 +197,7 @@ struct ScanItem: Codable {
     var rtt_ms: Double?
     var recovery_ms: Double?
     var detail: String
+    var group: String? = nil
 }
 
 struct ScanAPIResult: Codable {
@@ -180,6 +206,35 @@ struct ScanAPIResult: Codable {
     var tested: [ScanItem]
     var returned_to: String?
     var returned_ok: Bool?
+}
+
+struct DiscoverAPIResult: Codable {
+    var ok: Bool
+    var message: String
+    var tested_count: Int
+    var working: [ScanItem]
+    var selected_node: String?
+    var selected_rtt_ms: Double?
+    var outside_favorites: [String]
+}
+
+struct CurateAPIResult: Codable {
+    var ok: Bool
+    var message: String
+    var tested_count: Int
+    var working_count: Int
+    var top_nodes: [CuratedNodeRecord]
+    var selected_node: String?
+    var outside_favorites: [String]
+}
+
+struct ScheduleStatus: Codable {
+    var enabled: Bool
+    var hour: Int
+    var last_run_day: String
+    var last_summary: String
+    var curated_count: Int
+    var curated_nodes: [CuratedNodeRecord]
 }
 
 struct StatusSnapshot: Codable {
@@ -199,6 +254,11 @@ struct StatusSnapshot: Codable {
     var busy_task: String?
     var last_status_line: String
     var login_item_enabled: Bool
+    var nightly_scan_enabled: Bool
+    var nightly_scan_hour: Int
+    var last_nightly_summary: String
+    var curated_count: Int
+    var fallback_stage: Int
 }
 
 struct IPCRequest: Codable {

@@ -167,11 +167,17 @@ final class ControlServer {
             IPCResponse(ok: false, data: nil, error: "参数无效", message: "参数无效，未执行操作")
         }
         let allowed: [String: Set<String>] = [
-            "switch": ["target", "dry_run"], "recover": ["max_attempts", "budget_sec", "dry_run", "force"],
-            "scan": ["limit", "return_to"], "auto": ["minutes", "subcommand"], "history": ["limit"]
+            "switch": ["target", "dry_run"],
+            "recover": ["max_attempts", "budget_sec", "dry_run", "force"],
+            "scan": ["limit", "return_to"],
+            "discover": ["limit", "regional_only", "dry_run"],
+            "curate": ["include_regional", "switch_to_best"],
+            "schedule": ["subcommand", "hour"],
+            "auto": ["minutes", "subcommand"],
+            "history": ["limit"],
         ]
         guard Set(params.keys).isSubset(of: allowed[req.action] ?? []) else { return invalid() }
-        for key in ["dry_run", "force"] {
+        for key in ["dry_run", "force", "regional_only", "include_regional", "switch_to_best"] {
             if let value = params[key], value.boolValue == nil { return invalid() }
         }
         for key in ["limit", "max_attempts"] {
@@ -180,6 +186,7 @@ final class ControlServer {
         for key in ["minutes", "budget_sec"] {
             if let value = params[key], !(1...86400).contains(value.doubleValue ?? 0) { return invalid() }
         }
+        if let hourVal = params["hour"], !(0...23).contains(hourVal.intValue ?? -1) { return invalid() }
         switch req.action {
         case "ping":
             return IPCResponse(ok: true, data: .object(["pid": .int(Int(ProcessInfo.processInfo.processIdentifier))]), error: nil, message: "pong")
@@ -230,6 +237,30 @@ final class ControlServer {
             let returnTo = params["return_to"]?.stringValue
             let res = engine.scanFavorites(limit: limit, returnTo: returnTo)
             return IPCResponse(ok: res.ok, data: .fromEncodable(res), error: res.message, message: res.message)
+
+        case "discover":
+            let limit = params["limit"]?.intValue ?? 16
+            let regionalOnly = params["regional_only"]?.boolValue ?? false
+            let dryRun = params["dry_run"]?.boolValue ?? false
+            let res = engine.discoverWorkingNodes(limit: limit, regionalOnly: regionalOnly, dryRun: dryRun)
+            return IPCResponse(ok: res.ok, data: .fromEncodable(res), error: res.ok ? nil : res.message, message: res.message)
+
+        case "curate":
+            let includeRegional = params["include_regional"]?.boolValue ?? true
+            let switchToBest = params["switch_to_best"]?.boolValue ?? true
+            let res = engine.runFullCuration(includeRegional: includeRegional, switchToBest: switchToBest, isScheduled: false)
+            return IPCResponse(ok: res.ok, data: .fromEncodable(res), error: res.ok ? nil : res.message, message: res.message)
+
+        case "schedule":
+            let sub = params["subcommand"]?.stringValue ?? "status"
+            let hour = params["hour"]?.intValue
+            let (ok, msg, st) = engine.handleScheduleControl(subcommand: sub, hour: hour)
+            var data = AnyCodable.fromEncodable(st)
+            if case .object(var dict) = data {
+                dict["message"] = .string(msg)
+                data = .object(dict)
+            }
+            return IPCResponse(ok: ok, data: data, error: ok ? nil : msg, message: msg)
 
         case "auto":
             let sub = params["subcommand"]?.stringValue ?? ""
